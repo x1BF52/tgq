@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import math
 import random
+import re
 from datetime import datetime
 
 from . import config as _config
@@ -63,6 +65,62 @@ def _run_at_iso(tz_name: str, now_dt: datetime | None) -> str:
     return datetime.now(tz).isoformat(timespec="seconds")
 
 
+DEFAULT_BALANCE_RE = re.compile(
+    r"(?:(?:当前|可用|账户|剩余)?余额|balance)\s*[:：=＝]?\s*(?P<sign1>-?)\s*(?:USD|CNY|RMB|HKD)?\s*[$¥￥€£]?\s*(?P<sign2>-?)(?P<num>\d+(?:,\d{3})*(?:\.\d+)?)",
+    re.IGNORECASE,
+)
+
+
+def format_balance(value: float) -> str:
+    text = f"{float(value):.8f}".rstrip("0").rstrip(".")
+    return "0" if text in ("", "-0") else text
+
+
+def extract_balance(reply: str, pattern: str = "") -> float | None:
+    text = str(reply or "")
+    if not text:
+        return None
+    custom = str(pattern or "").strip()
+    if custom:
+        try:
+            regex = re.compile(custom, re.IGNORECASE)
+        except re.error:
+            return None
+    else:
+        regex = DEFAULT_BALANCE_RE
+    match = regex.search(text)
+    if not match:
+        return None
+    if not custom:
+        sign = "-" if (match.group("sign1") or match.group("sign2")) else ""
+        raw = sign + match.group("num")
+    else:
+        raw = match.group(1) if match.lastindex else match.group(0)
+    if raw is None:
+        return None
+    cleaned = str(raw).strip().replace(",", "")
+    if custom and not re.fullmatch(r"-?\d+(?:\.\d+)?", cleaned):
+        num_match = re.search(r"-?\d+(?:,\d{3})*(?:\.\d+)?", cleaned)
+        if not num_match:
+            return None
+        cleaned = num_match.group(0).replace(",", "")
+    try:
+        value = float(cleaned)
+    except ValueError:
+        return None
+    return value if math.isfinite(value) else None
+
+
+def _parse_threshold(value: object) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        num = float(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+    return num if math.isfinite(num) else None
+
+
 def _already_ok_today(previous: dict, today: str) -> bool:
     if previous.get("last_ok_date") == today:
         return True
@@ -75,11 +133,18 @@ def _build_notification(
     reply: str,
     error: str,
     run_at: str,
+    *,
+    balance: float | None = None,
+    balance_threshold: float | None = None,
+    low_balance: bool = False,
 ) -> tuple[str, str, dict]:
     task_id = str(task.get("id") or "")
     name = str(task.get("name") or task_id)
     succeeded = status == "ok"
-    title = f"TG 签到{'成功' if succeeded else '失败'}: {name}"
+    if succeeded and low_balance:
+        title = f"⚠️ 余额不足 · TG 签到成功: {name}"
+    else:
+        title = f"TG 签到{'成功' if succeeded else '失败'}: {name}"
     chat_label = str(task.get("chat_title") or task.get("chat_id") or "")
     lines = [
         f"任务: {name} ({task_id})",
@@ -87,6 +152,10 @@ def _build_notification(
         f"命令: {task.get('command', '')}",
         f"状态: {'成功' if succeeded else '失败'}",
     ]
+    if low_balance and balance is not None and balance_threshold is not None:
+        lines.append(
+            f"⚠️ 余额报警: 当前 {format_balance(balance)} < 阈值 {format_balance(balance_threshold)}"
+        )
     if succeeded and reply:
         lines.append(f"回复: {reply}")
     if not succeeded and error:
@@ -103,6 +172,9 @@ def _build_notification(
         "command": task.get("command", ""),
         "reply": reply,
         "error": error,
+        "balance": balance,
+        "balance_threshold": balance_threshold,
+        "low_balance": low_balance,
         "timestamp": run_at,
     }
     return title, body, event
@@ -217,10 +289,20 @@ async def run_task(
             error = error_text
             break
 
+    balance = extract_balance(reply, str(task.get("balance_regex") or "")) if (status == "ok" and reply) else None
+    balance_threshold = _parse_threshold(task.get("balance_threshold"))
+    low_balance = (
+        status == "ok"
+        and balance is not None
+        and balance_threshold is not None
+        and balance < balance_threshold
+    )
+
     run_at = _run_at_iso(tz_name, now_dt)
     prev_ok_date = previous.get("last_ok_date", "")
     if not prev_ok_date and previous.get("status") == "ok":
         prev_ok_date = previous.get("last_date", "")
+    prev_balance = previous.get("last_balance")
     entry = {
         "last_date": previous.get("last_date", ""),
         "last_ok_date": today if status == "ok" else prev_ok_date,
@@ -229,6 +311,10 @@ async def run_task(
         "reply": reply,
         "error": error,
     }
+    if balance is not None:
+        entry["last_balance"] = balance
+    elif prev_balance is not None:
+        entry["last_balance"] = prev_balance
     if status == "ok":
         entry["last_date"] = today
     tasks_state[task_id] = entry
@@ -236,6 +322,8 @@ async def run_task(
 
     if status == "ok":
         log_line = f"[{_timestamp(tz_name)}] [{task_id}] 成功 {task_name}"
+        if low_balance and balance is not None and balance_threshold is not None:
+            log_line += f" [余额不足: {format_balance(balance)} < {format_balance(balance_threshold)}]"
         if reply:
             compact_reply = " ".join(reply.splitlines()).strip()
             log_line += f" | 回复: {compact_reply[:200]}"
@@ -246,10 +334,19 @@ async def run_task(
 
     notifications: list[dict] = []
     notify_on = str(task.get("notify_on") or "all").strip().lower()
-    should_notify = notify_on == "all" or (notify_on == "fail" and status == "failed")
+    should_notify = notify_on == "all" or (notify_on == "fail" and (status == "failed" or low_balance))
     if should_notify:
         try:
-            title, body, event = _build_notification(task, status, reply, error, run_at)
+            title, body, event = _build_notification(
+                task,
+                status,
+                reply,
+                error,
+                run_at,
+                balance=balance,
+                balance_threshold=balance_threshold,
+                low_balance=low_balance,
+            )
             notify_cfg = cfg.get("notify") if isinstance(cfg.get("notify"), dict) else {}
             tg_section = notify_cfg.get("tg_saved") if isinstance(notify_cfg.get("tg_saved"), dict) else {}
             tg_enabled = bool(tg_section.get("enabled"))
@@ -288,6 +385,9 @@ async def run_task(
         "status": status,
         "reply": reply,
         "error": error,
+        "balance": balance,
+        "balance_threshold": balance_threshold,
+        "low_balance": low_balance,
         "notifications": notifications,
     }
 

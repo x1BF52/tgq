@@ -229,6 +229,19 @@ def _as_int(value: object, default: int) -> int:
         return default
 
 
+def _as_optional_float(value: object) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        num = float(text)
+    except (TypeError, ValueError):
+        return None
+    return num if num == num and num not in (float("inf"), float("-inf")) else None
+
+
 def make_task(
     task_id: str | None = None,
     name: str = "",
@@ -244,6 +257,8 @@ def make_task(
     retry_delay: int = 120,
     enabled: bool = True,
     notify_on: str = "all",
+    balance_threshold: float | None = None,
+    balance_regex: str = "",
     **kwargs: object,
 ) -> dict:
     if task_id is None:
@@ -275,6 +290,8 @@ def make_task(
         "retry_delay": max(1, _as_int(retry_delay, 120)),
         "enabled": bool(enabled),
         "notify_on": notify,
+        "balance_threshold": _as_optional_float(balance_threshold),
+        "balance_regex": str(balance_regex or "").strip(),
     }
 
 

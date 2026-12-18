@@ -173,6 +173,8 @@ def cmd_add(args) -> int:
         retry_delay=args.retry_delay,
         enabled=not args.disabled,
         notify_on=notify_on,
+        balance_threshold=args.balance_threshold,
+        balance_regex=args.balance_regex or "",
     )
     tasks.append(task)
     save_config(cfg)
@@ -439,6 +441,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_add.add_argument("--retries", type=int, default=1)
     p_add.add_argument("--retry-delay", type=int, default=120)
     p_add.add_argument("--notify-on", default="all")
+    p_add.add_argument("--balance-threshold", type=float, default=None, help="余额低于该阈值时报警")
+    p_add.add_argument("--balance-regex", default="", help="自定义余额提取正则（留空用默认）")
     p_add.add_argument("--disabled", action="store_true")
     p_add.add_argument("--sync", action="store_true")
     p_add.set_defaults(func=cmd_add)

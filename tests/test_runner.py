@@ -380,6 +380,80 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
         ev3 = SimpleNamespace(message="纯字符串")
         self.assertEqual(_extract_message_text(ev3), "纯字符串")
 
+    def test_extract_balance_patterns(self):
+        hyvps = (
+            "ccber\n"
+            "🎉 签到成功！+$0.0015846\n"
+            "昨日消费（UTC）：$0.015846\n"
+            "余额：$3.22132687\n\n"
+            "每日重置：00:00 UTC"
+        )
+        self.assertAlmostEqual(runner.extract_balance(hyvps), 3.22132687)
+        self.assertAlmostEqual(runner.extract_balance("当前余额: ¥0.85"), 0.85)
+        self.assertAlmostEqual(runner.extract_balance("Balance: $1,234.50"), 1234.5)
+        self.assertAlmostEqual(runner.extract_balance("可用余额：USD 12"), 12.0)
+        self.assertAlmostEqual(runner.extract_balance("余额：-$0.50"), -0.5)
+        self.assertIsNone(runner.extract_balance("本个 UTC 日已签到过了。"))
+        self.assertAlmostEqual(runner.extract_balance("剩余积分: 42.5 分", r"剩余积分:\s*([\d.]+)"), 42.5)
+        self.assertAlmostEqual(runner.extract_balance("剩余积分: 42 分", r"剩余积分:\s*\d+"), 42.0)
+        self.assertIsNone(runner.extract_balance("余额：$3.22", "[invalid("))
+        self.assertEqual(runner.format_balance(3.22132687), "3.22132687")
+        self.assertEqual(runner.format_balance(5.0), "5")
+
+    async def test_low_balance_alert_notifies_even_when_notify_on_fail(self):
+        sent_notifications = []
+
+        def notify_fn(cfg, title, body, event):
+            sent_notifications.append((title, body, event))
+            return [{"channel": "qqbot", "ok": True, "error": ""}]
+
+        async def send_fn(client, task):
+            return {"ok": True, "reply": "签到成功！+$0.01\n余额：$0.85"}
+
+        task = self.make_task(notify_on="fail", retries=0, balance_threshold=1.0)
+        state = {"tasks": {}}
+        res = await runner.run_task(
+            task, self.make_cfg(), state, client=object(), no_delay=True,
+            send_fn=send_fn, notify_fn=notify_fn, now_fn=lambda: self.now,
+        )
+        self.assertEqual(res["status"], "ok")
+        self.assertTrue(res["low_balance"])
+        self.assertAlmostEqual(res["balance"], 0.85)
+        self.assertAlmostEqual(state["tasks"]["t1"]["last_balance"], 0.85)
+        self.assertEqual(len(sent_notifications), 1)
+        self.assertIn("余额不足", sent_notifications[0][0])
+        self.assertIn("0.85 < 阈值 1", sent_notifications[0][1])
+
+        # Above threshold with notify_on=fail -> no notification
+        sent_notifications.clear()
+        task_ok = self.make_task(notify_on="fail", retries=0, balance_threshold=0.5)
+        res_ok = await runner.run_task(
+            task_ok, self.make_cfg(), {"tasks": {}}, client=object(), no_delay=True,
+            send_fn=send_fn, notify_fn=notify_fn, now_fn=lambda: self.now,
+        )
+        self.assertFalse(res_ok["low_balance"])
+        self.assertEqual(sent_notifications, [])
+
+        # notify_on=none suppresses alert
+        task_none = self.make_task(notify_on="none", retries=0, balance_threshold=5.0)
+        await runner.run_task(
+            task_none, self.make_cfg(), {"tasks": {}}, client=object(), no_delay=True,
+            send_fn=send_fn, notify_fn=notify_fn, now_fn=lambda: self.now,
+        )
+        self.assertEqual(sent_notifications, [])
+
+        # Reply without balance preserves previous last_balance without false alarm
+        async def send_dup(client, task):
+            return {"ok": True, "reply": "本个 UTC 日已签到过了。"}
+
+        res_dup = await runner.run_task(
+            task, self.make_cfg(), state, client=object(), force=True, no_delay=True,
+            send_fn=send_dup, notify_fn=notify_fn, now_fn=lambda: self.now,
+        )
+        self.assertFalse(res_dup["low_balance"])
+        self.assertAlmostEqual(state["tasks"]["t1"]["last_balance"], 0.85)
+        self.assertEqual(sent_notifications, [])
+
 
 if __name__ == "__main__":
     unittest.main()
