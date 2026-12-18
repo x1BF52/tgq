@@ -132,18 +132,24 @@ while [[ $# -gt 0 ]]; do
 done
 
 ensure_deps() {
-  local need_install=0
-  command -v python3 >/dev/null 2>&1 || need_install=1
-  if [[ "$LOCAL" -ne 1 ]]; then
-    command -v curl >/dev/null 2>&1 || need_install=1
-  fi
-  command -v tar >/dev/null 2>&1 || need_install=1
+  local need_python=0 need_venv=0 need_curl=0 need_tar=0 need_ca=0
   if command -v python3 >/dev/null 2>&1; then
-    python3 -c "import venv, ensurepip" >/dev/null 2>&1 || need_install=1
+    python3 -c "import venv, ensurepip" >/dev/null 2>&1 || need_venv=1
+  else
+    need_python=1
+    need_venv=1
   fi
-  if [[ "$need_install" -eq 0 ]]; then
+  if [[ "$LOCAL" -ne 1 ]]; then
+    command -v curl >/dev/null 2>&1 || need_curl=1
+  fi
+  command -v tar >/dev/null 2>&1 || need_tar=1
+  if [[ ! -f /etc/ssl/certs/ca-certificates.crt && ! -f /etc/pki/tls/certs/ca-bundle.crt ]]; then
+    need_ca=1
+  fi
+  if [[ $((need_python + need_venv + need_curl + need_tar + need_ca)) -eq 0 ]]; then
     return 0
   fi
+
   local sudo_cmd=""
   if [[ "$(id -u)" -ne 0 ]]; then
     if command -v sudo >/dev/null 2>&1; then
@@ -152,15 +158,43 @@ ensure_deps() {
       warn "缺少依赖且当前不是 root，将尝试继续（如失败请手动安装 python3/venv/curl/tar）"
     fi
   fi
+
+  local -a pkgs=()
   if command -v apt-get >/dev/null 2>&1; then
+    # 不装 python3-pip 且禁用 recommends，避免 apt 顺带拉取 gcc/g++/build-essential/python3-dev
+    # python3-venv 自带 ensurepip，会在虚拟环境内自动提供 pip
+    [[ "$need_python" -eq 1 ]] && pkgs+=(python3)
+    [[ "$need_venv" -eq 1 ]] && pkgs+=(python3-venv)
+    [[ "$need_curl" -eq 1 ]] && pkgs+=(curl)
+    [[ "$need_tar" -eq 1 ]] && pkgs+=(tar)
+    [[ "$need_ca" -eq 1 ]] && pkgs+=(ca-certificates)
+    info "安装缺少的系统依赖: ${pkgs[*]}"
     $sudo_cmd apt-get update -y
-    $sudo_cmd apt-get install -y python3 python3-venv python3-pip curl tar ca-certificates
+    $sudo_cmd env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${pkgs[@]}"
   elif command -v dnf >/dev/null 2>&1; then
-    $sudo_cmd dnf install -y python3 python3-pip curl tar ca-certificates
+    [[ "$need_python" -eq 1 ]] && pkgs+=(python3)
+    [[ "$need_venv" -eq 1 ]] && pkgs+=(python3-pip)
+    [[ "$need_curl" -eq 1 ]] && pkgs+=(curl)
+    [[ "$need_tar" -eq 1 ]] && pkgs+=(tar)
+    [[ "$need_ca" -eq 1 ]] && pkgs+=(ca-certificates)
+    info "安装缺少的系统依赖: ${pkgs[*]}"
+    $sudo_cmd dnf install -y --setopt=install_weak_deps=False "${pkgs[@]}"
   elif command -v yum >/dev/null 2>&1; then
-    $sudo_cmd yum install -y python3 python3-pip curl tar ca-certificates
+    [[ "$need_python" -eq 1 ]] && pkgs+=(python3)
+    [[ "$need_venv" -eq 1 ]] && pkgs+=(python3-pip)
+    [[ "$need_curl" -eq 1 ]] && pkgs+=(curl)
+    [[ "$need_tar" -eq 1 ]] && pkgs+=(tar)
+    [[ "$need_ca" -eq 1 ]] && pkgs+=(ca-certificates)
+    info "安装缺少的系统依赖: ${pkgs[*]}"
+    $sudo_cmd yum install -y "${pkgs[@]}"
   elif command -v apk >/dev/null 2>&1; then
-    $sudo_cmd apk add --no-cache python3 py3-pip curl tar ca-certificates bash
+    [[ "$need_python" -eq 1 ]] && pkgs+=(python3)
+    [[ "$need_venv" -eq 1 ]] && pkgs+=(py3-pip)
+    [[ "$need_curl" -eq 1 ]] && pkgs+=(curl)
+    [[ "$need_tar" -eq 1 ]] && pkgs+=(tar)
+    [[ "$need_ca" -eq 1 ]] && pkgs+=(ca-certificates)
+    info "安装缺少的系统依赖: ${pkgs[*]}"
+    $sudo_cmd apk add --no-cache "${pkgs[@]}"
   else
     warn "未检测到受支持的包管理器（apt-get/dnf/yum/apk），请手动安装 python3/venv/curl/tar"
   fi
