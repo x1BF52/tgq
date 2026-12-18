@@ -94,6 +94,15 @@ class SchedulerTests(unittest.TestCase):
         )
         self.assertIn(r"a\%b", lines[0])
 
+    def test_merge_crontab_rejects_unclosed_block_and_newline_paths(self):
+        with self.assertRaises(ValueError):
+            scheduler.merge_crontab("keep\n# >>> tgq >>>\n0 0 * * * user\n", ["new"])
+        with self.assertRaises(ValueError):
+            scheduler.merge_crontab("# <<< tgq <<<\nkeep\n", ["new"])
+        cfg = {"tasks": [{"id": "t1", "enabled": True, "cron": "5 8 * * *"}]}
+        with self.assertRaises(ValueError):
+            scheduler.build_cron_lines(cfg, tgq_bin="/opt/tgq", data_dir=Path("/tmp/bad\npath"))
+
     def test_merge_crontab_removes_block_when_empty(self):
         existing = (
             "MAILTO=me\n"

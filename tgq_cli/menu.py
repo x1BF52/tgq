@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+import math
 import re
 import shutil
 import subprocess
@@ -96,8 +97,8 @@ def print_tasks(cfg: dict, state: dict | None = None) -> None:
         chat = str(task.get("chat_title") or task.get("chat_id") or "")
         command = str(task.get("command") or "")
         cron = str(task.get("cron") or "")
-        dmin = task.get("delay_min", 0)
-        dmax = task.get("delay_max", 0)
+        dmin = task.get("delay_min") if task.get("delay_min") is not None else 0
+        dmax = task.get("delay_max") if task.get("delay_max") is not None else 0
         status_badge = ui.green("启用") if task.get("enabled") else ui.yellow("停用")
         entry = task_states.get(task_id) if isinstance(task_states.get(task_id), dict) else {}
         last = "未运行"
@@ -518,12 +519,18 @@ def _ask_balance_alert(
         except ValueError:
             ui.warn("请输入有效数字（如 1.0），或输入 off 关闭")
             continue
+        if not math.isfinite(threshold):
+            ui.warn("请输入有限数字（不能是 nan 或 inf）")
+            continue
         break
     while True:
         regex = ui.ask("自定义余额正则（留空用默认，已支持「余额：$3.22」）", str(cur_regex or "")).strip()
         if regex.lower() in ("off", "none", "default"):
             return threshold, ""
         if regex:
+            if len(regex) > runner.MAX_BALANCE_REGEX_LEN:
+                ui.warn(f"正则表达式过长（最多 {runner.MAX_BALANCE_REGEX_LEN} 字符）")
+                continue
             try:
                 re.compile(regex)
             except re.error as exc:
@@ -987,10 +994,15 @@ def _qq_bind(cfg: dict) -> None:
         return
     qq = cfg.setdefault("notify", {}).setdefault("qqbot", {})
     old_app_id = str(qq.get("app_id") or "")
-    new_app_id = str(result.get("app_id") or "")
-    qq["app_id"] = new_app_id
-    qq["app_secret"] = str(result.get("app_secret") or "")
-    user_openid = str(result.get("user_openid") or "")
+    new_app_id = str(result.get("app_id") or "").strip()
+    new_secret = str(result.get("app_secret") or "").strip()
+    if new_app_id:
+        qq["app_id"] = new_app_id
+    if new_secret:
+        qq["app_secret"] = new_secret
+    else:
+        ui.warn("绑定未返回 AppSecret，保留原有值")
+    user_openid = str(result.get("user_openid") or "").strip()
     scene = str(qq.get("scene") or "c2c")
     if old_app_id and new_app_id and old_app_id != new_app_id and scene == "c2c":
         qq["target"] = ""
@@ -1159,13 +1171,19 @@ def _menu_config(cfg: dict) -> None:
     current_tz = str(cfg.get("timezone") or "Asia/Shanghai")
     new_tz = ui.ask("时区（IANA 名称，如 Asia/Shanghai）", current_tz).strip()
     if new_tz and new_tz != current_tz:
-        cfg["timezone"] = new_tz
-        save_config(cfg)
-        ui.ok(f"时区已设置为 {new_tz}")
+        tz_ok = False
         try:
             ZoneInfo(new_tz)
+            tz_ok = True
         except Exception:
-            ui.warn("系统未找到该时区数据，运行时可能回退为 UTC")
+            if new_tz in ("UTC", "Asia/Shanghai"):
+                tz_ok = True
+        if not tz_ok:
+            ui.err(f"无效时区（或系统缺少 tzdata）: {new_tz}，未保存")
+        else:
+            cfg["timezone"] = new_tz
+            save_config(cfg)
+            ui.ok(f"时区已设置为 {new_tz}")
     ui.warn("提醒：crontab 使用系统时区，请确保系统时区与任务时区一致。")
 
 
@@ -1208,17 +1226,23 @@ def _menu_uninstall(cfg: dict) -> bool:
     except Exception as exc:
         ui.warn(f"移除 crontab 失败: {exc}")
     install_dir = get_install_dir()
+    resolved_install = install_dir.resolve()
+    if resolved_install in (Path("/"), Path.home().resolve()):
+        ui.err(f"拒绝卸载不安全的目录: {resolved_install}")
+        return False
+    keep_install_dir_for_data = False
     if keep_data and _is_within(data_dir, install_dir):
         fallback = Path.home() / ".config" / "tgq"
         try:
             if fallback.resolve() != data_dir.resolve():
-                fallback.parent.mkdir(parents=True, exist_ok=True)
                 if fallback.exists():
-                    shutil.copytree(data_dir, fallback, dirs_exist_ok=True)
+                    keep_install_dir_for_data = True
+                    ui.warn(f"目标目录 {fallback} 已存在，将保留数据在原路径 {data_dir}，避免覆盖")
                 else:
+                    fallback.parent.mkdir(parents=True, exist_ok=True)
                     shutil.move(str(data_dir), str(fallback))
-                data_dir = fallback
-                ui.info(f"数据目录已迁移至 {fallback}")
+                    data_dir = fallback
+                    ui.info(f"数据目录已迁移至 {fallback}")
         except Exception as exc:
             ui.err(f"迁移数据目录失败: {exc}")
             return False
@@ -1233,14 +1257,23 @@ def _menu_uninstall(cfg: dict) -> bool:
         Path.home() / ".local" / "bin" / "tgq",
     ):
         try:
-            if candidate.is_symlink():
-                target = candidate.resolve()
-                if target == (install_dir / "tgq").resolve() or target.name == "tgq":
-                    candidate.unlink()
+            if candidate.is_symlink() and candidate.resolve() == (install_dir / "tgq").resolve():
+                candidate.unlink()
         except OSError:
             pass
+    known_entries = (
+        "tgq", "tgq_cli", "venv", ".venv", "tests",
+        "install.sh", "requirements.txt", "README.md", ".gitignore", "__pycache__",
+    )
     try:
-        if install_dir.exists() and str(install_dir) not in ("/", ""):
+        if keep_install_dir_for_data:
+            for item_name in known_entries:
+                item = install_dir / item_name
+                if item.is_symlink() or item.is_file():
+                    item.unlink()
+                elif item.is_dir():
+                    shutil.rmtree(item, ignore_errors=True)
+        elif install_dir.exists():
             shutil.rmtree(install_dir, ignore_errors=True)
     except Exception as exc:
         ui.err(f"删除安装目录失败: {exc}")

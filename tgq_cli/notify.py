@@ -64,6 +64,8 @@ def _is_valid_webhook_url(raw: str) -> bool:
         parsed = urllib.parse.urlsplit(text)
         if parsed.scheme.lower() not in ("http", "https"):
             return False
+        if parsed.username or parsed.password:
+            return False
         host = parsed.hostname
         if not host or any(ch.isspace() for ch in host):
             return False
@@ -127,12 +129,18 @@ def _http_request(
     try:
         resp = op.open(req, timeout=timeout)  # type: ignore[attr-defined]
     except urllib.error.HTTPError as exc:
-        return {
-            "status": int(getattr(exc, "code", 0) or 0),
-            "body": _read_body(exc),
-            "content_type": _content_type(getattr(exc, "headers", None)),
-            "error": None,
-        }
+        try:
+            return {
+                "status": int(getattr(exc, "code", 0) or 0),
+                "body": _read_body(exc),
+                "content_type": _content_type(getattr(exc, "headers", None)),
+                "error": None,
+            }
+        finally:
+            try:
+                exc.close()
+            except Exception:
+                pass
     except Exception as exc:
         return {"status": None, "body": "", "content_type": "", "error": str(exc)[:200]}
     try:
@@ -229,7 +237,7 @@ def reset_qq_cache() -> None:
     global _qq_gen
     with _qq_lock:
         _qq_tokens.clear()
-        _qq_gen = 0
+        _qq_gen += 1
 
 
 def _resolve_token_url(raw: str) -> tuple[str, str]:

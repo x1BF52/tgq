@@ -150,10 +150,10 @@ ensure_deps() {
     return 0
   fi
 
-  local sudo_cmd=""
+  local -a sudo_cmd=()
   if [[ "$(id -u)" -ne 0 ]]; then
     if command -v sudo >/dev/null 2>&1; then
-      sudo_cmd="sudo"
+      sudo_cmd=(sudo)
     else
       warn "缺少依赖且当前不是 root，将尝试继续（如失败请手动安装 python3/venv/curl/tar）"
     fi
@@ -169,8 +169,8 @@ ensure_deps() {
     [[ "$need_tar" -eq 1 ]] && pkgs+=(tar)
     [[ "$need_ca" -eq 1 ]] && pkgs+=(ca-certificates)
     info "安装缺少的系统依赖: ${pkgs[*]}"
-    $sudo_cmd apt-get update -y
-    $sudo_cmd env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${pkgs[@]}"
+    "${sudo_cmd[@]}" apt-get update -y
+    "${sudo_cmd[@]}" env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${pkgs[@]}"
   elif command -v dnf >/dev/null 2>&1; then
     [[ "$need_python" -eq 1 ]] && pkgs+=(python3)
     [[ "$need_venv" -eq 1 ]] && pkgs+=(python3-pip)
@@ -178,7 +178,7 @@ ensure_deps() {
     [[ "$need_tar" -eq 1 ]] && pkgs+=(tar)
     [[ "$need_ca" -eq 1 ]] && pkgs+=(ca-certificates)
     info "安装缺少的系统依赖: ${pkgs[*]}"
-    $sudo_cmd dnf install -y --setopt=install_weak_deps=False "${pkgs[@]}"
+    "${sudo_cmd[@]}" dnf install -y --setopt=install_weak_deps=False "${pkgs[@]}"
   elif command -v yum >/dev/null 2>&1; then
     [[ "$need_python" -eq 1 ]] && pkgs+=(python3)
     [[ "$need_venv" -eq 1 ]] && pkgs+=(python3-pip)
@@ -186,7 +186,7 @@ ensure_deps() {
     [[ "$need_tar" -eq 1 ]] && pkgs+=(tar)
     [[ "$need_ca" -eq 1 ]] && pkgs+=(ca-certificates)
     info "安装缺少的系统依赖: ${pkgs[*]}"
-    $sudo_cmd yum install -y "${pkgs[@]}"
+    "${sudo_cmd[@]}" yum install -y "${pkgs[@]}"
   elif command -v apk >/dev/null 2>&1; then
     [[ "$need_python" -eq 1 ]] && pkgs+=(python3)
     [[ "$need_venv" -eq 1 ]] && pkgs+=(py3-pip)
@@ -194,10 +194,37 @@ ensure_deps() {
     [[ "$need_tar" -eq 1 ]] && pkgs+=(tar)
     [[ "$need_ca" -eq 1 ]] && pkgs+=(ca-certificates)
     info "安装缺少的系统依赖: ${pkgs[*]}"
-    $sudo_cmd apk add --no-cache "${pkgs[@]}"
+    "${sudo_cmd[@]}" apk add --no-cache "${pkgs[@]}"
   else
     warn "未检测到受支持的包管理器（apt-get/dnf/yum/apk），请手动安装 python3/venv/curl/tar"
   fi
+}
+
+install_from_dir() {
+  local src="$1"
+  if [[ ! -f "$src/tgq" || ! -f "$src/requirements.txt" || ! -d "$src/tgq_cli" ]]; then
+    err "源码目录不完整，缺少 tgq / requirements.txt / tgq_cli: $src"
+    exit 1
+  fi
+  mkdir -p "$INSTALL_DIR"
+  rm -rf "$INSTALL_DIR/tgq_cli.new" "$INSTALL_DIR/tgq_cli.old"
+  tar -C "$src" \
+    --exclude='./.git' \
+    --exclude='./.venv' \
+    --exclude='./venv' \
+    --exclude='./data' \
+    --exclude='./tgq_cli' \
+    --exclude='__pycache__' \
+    --exclude='*.pyc' \
+    -cf - . | tar -C "$INSTALL_DIR" -xf -
+  # 清理旧版本残余文件：先解到 tgq_cli.new 再原子替换
+  mkdir -p "$INSTALL_DIR/tgq_cli.new"
+  tar -C "$src/tgq_cli" --exclude='__pycache__' --exclude='*.pyc' -cf - . | tar -C "$INSTALL_DIR/tgq_cli.new" -xf -
+  if [[ -d "$INSTALL_DIR/tgq_cli" ]]; then
+    mv "$INSTALL_DIR/tgq_cli" "$INSTALL_DIR/tgq_cli.old"
+  fi
+  mv "$INSTALL_DIR/tgq_cli.new" "$INSTALL_DIR/tgq_cli"
+  rm -rf "$INSTALL_DIR/tgq_cli.old"
 }
 
 copy_local() {
@@ -206,16 +233,7 @@ copy_local() {
     info "源目录与安装目录相同，跳过复制"
     return 0
   fi
-  mkdir -p "$INSTALL_DIR"
-  rm -rf "$INSTALL_DIR/tgq_cli"
-  tar -C "$src" \
-    --exclude='./.git' \
-    --exclude='./.venv' \
-    --exclude='./venv' \
-    --exclude='./data' \
-    --exclude='__pycache__' \
-    --exclude='*.pyc' \
-    -cf - . | tar -C "$INSTALL_DIR" -xf -
+  install_from_dir "$src"
 }
 
 download_remote() {
@@ -251,13 +269,7 @@ download_remote() {
     err "源码压缩包内容为空"
     exit 1
   fi
-  mkdir -p "$INSTALL_DIR"
-  rm -rf "$INSTALL_DIR/tgq_cli"
-  tar -C "$src_dir" \
-    --exclude='./data' \
-    --exclude='__pycache__' \
-    --exclude='*.pyc' \
-    -cf - . | tar -C "$INSTALL_DIR" -xf -
+  install_from_dir "$src_dir"
 }
 
 do_uninstall() {
@@ -285,10 +297,10 @@ do_uninstall() {
     esac
   fi
 
-  if command -v tgq >/dev/null 2>&1; then
-    tgq cron rm >/dev/null 2>&1 || true
-  elif [[ -x "$INSTALL_DIR/tgq" ]]; then
+  if [[ -x "$INSTALL_DIR/tgq" ]]; then
     "$INSTALL_DIR/tgq" cron rm >/dev/null 2>&1 || true
+  elif command -v tgq >/dev/null 2>&1; then
+    tgq cron rm >/dev/null 2>&1 || true
   fi
 
   rm -f "$BIN_DIR/tgq" || true

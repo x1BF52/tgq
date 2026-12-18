@@ -32,6 +32,23 @@ def save_state(state: dict) -> None:
     _config.save_state(state)
 
 
+_DEFAULT_SAVE_STATE = save_state
+
+
+def _persist_task_state(state: dict, task_id: str, entry: dict) -> None:
+    if save_state is not _DEFAULT_SAVE_STATE:
+        save_state(state)
+        return
+    with _config.file_lock("state.lock"):
+        latest = load_state()
+        latest_tasks = latest.setdefault("tasks", {})
+        if not isinstance(latest_tasks, dict):
+            latest_tasks = {}
+            latest["tasks"] = latest_tasks
+        latest_tasks[task_id] = entry
+        save_state(latest)
+
+
 def today_str(tz_name: str, now=None) -> str:
     return _config.today_str(tz_name, now)
 
@@ -65,8 +82,11 @@ def _run_at_iso(tz_name: str, now_dt: datetime | None) -> str:
     return datetime.now(tz).isoformat(timespec="seconds")
 
 
+MAX_BALANCE_REGEX_LEN = 200
+MAX_BALANCE_REPLY_LEN = 4096
+
 DEFAULT_BALANCE_RE = re.compile(
-    r"(?:(?:当前|可用|账户|剩余)?余额|balance)\s*[:：=＝]?\s*(?P<sign1>-?)\s*(?:USD|CNY|RMB|HKD)?\s*[$¥￥€£]?\s*(?P<sign2>-?)(?P<num>\d+(?:,\d{3})*(?:\.\d+)?)",
+    r"(?:(?:当前|可用|账户|剩余)?余额|balance)\s*[:：=＝]?\s*(?P<sign1>-?)\s*(?:USD|CNY|RMB|HKD)?\s*[$¥￥€£]?\s*(?P<sign2>-?)(?P<num>\d+(?:,\d{3})*(?:\.\d+)?(?:[eE][+-]?\d+)?)",
     re.IGNORECASE,
 )
 
@@ -77,11 +97,13 @@ def format_balance(value: float) -> str:
 
 
 def extract_balance(reply: str, pattern: str = "") -> float | None:
-    text = str(reply or "")
+    text = str(reply or "")[:MAX_BALANCE_REPLY_LEN]
     if not text:
         return None
     custom = str(pattern or "").strip()
     if custom:
+        if len(custom) > MAX_BALANCE_REGEX_LEN:
+            return None
         try:
             regex = re.compile(custom, re.IGNORECASE)
         except re.error:
@@ -228,6 +250,20 @@ async def run_task(
         if delay > 0:
             append_log(f"[{_timestamp(tz_name)}] [{task_id}] 延迟 {delay} 秒后执行")
             await sleep_fn(delay)
+            # 延迟可能跨越午夜，重算当前日期并复查幂等
+            now_dt = now_fn() if now_fn is not None else None
+            today = today_str(tz_name, now_dt)
+            if save_state is _DEFAULT_SAVE_STATE:
+                fresh = load_state().get("tasks", {})
+                if isinstance(fresh, dict) and isinstance(fresh.get(task_id), dict):
+                    previous = fresh[task_id]
+            if _already_ok_today(previous, today):
+                return {
+                    "task_id": task_id,
+                    "name": task_name,
+                    "status": "skipped",
+                    "reason": "already_checked_in_today",
+                }
 
     try:
         retries = max(0, int(task.get("retries", 1)))
@@ -318,7 +354,7 @@ async def run_task(
     if status == "ok":
         entry["last_date"] = today
     tasks_state[task_id] = entry
-    save_state(state)
+    _persist_task_state(state, task_id, entry)
 
     if status == "ok":
         log_line = f"[{_timestamp(tz_name)}] [{task_id}] 成功 {task_name}"
@@ -334,6 +370,8 @@ async def run_task(
 
     notifications: list[dict] = []
     notify_on = str(task.get("notify_on") or "all").strip().lower()
+    if notify_on not in ("all", "fail", "none"):
+        notify_on = "all"
     should_notify = notify_on == "all" or (notify_on == "fail" and (status == "failed" or low_balance))
     if should_notify:
         try:

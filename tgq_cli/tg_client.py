@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import asyncio
-import shutil
+import re
 
 from .config import ensure_data_dir, get_data_dir, harden_session_file, session_path
+
+_CMD_BOT_RE = re.compile(r"^/[A-Za-z0-9_]+@([A-Za-z0-9_]{3,})\b")
+_SESSION_FILENAMES = ("tgq.session", "tgq.session-journal", "tgq.session-wal", "tgq.session-shm")
 
 
 def _load_telethon():
@@ -121,17 +124,13 @@ async def get_login_status(cfg: dict) -> tuple[bool, str]:
 
 def _remove_session_files() -> None:
     data_dir = get_data_dir()
-    try:
-        for path in data_dir.glob("tgq.session*"):
-            try:
-                if path.is_dir():
-                    shutil.rmtree(path, ignore_errors=True)
-                else:
-                    path.unlink()
-            except OSError:
-                pass
-    except OSError:
-        pass
+    for name in _SESSION_FILENAMES:
+        path = data_dir / name
+        try:
+            if path.is_file() or path.is_symlink():
+                path.unlink()
+        except OSError:
+            pass
 
 
 async def logout(cfg: dict) -> None:
@@ -217,6 +216,8 @@ async def send_checkin(client, task: dict) -> dict:
     except (TypeError, ValueError):
         wait_reply = 15
     reply_from = str(task.get("reply_from") or "").strip().lstrip("@").lower()
+    cmd_match = _CMD_BOT_RE.match(command.strip())
+    inferred_bot = cmd_match.group(1).lower() if (not reply_from and cmd_match) else ""
 
     if wait_reply <= 0:
         sent = await client.send_message(entity, command)
@@ -227,9 +228,7 @@ async def send_checkin(client, task: dict) -> dict:
     done = asyncio.Event()
     pending: list[object] = []
 
-    async def sender_matches(event: object, sent: object) -> bool:
-        if not reply_from:
-            return False
+    async def get_sender_info(event: object) -> tuple[str, object, bool | None]:
         sender = getattr(event, "sender", None)
         if sender is None:
             get_sender = getattr(event, "get_sender", None)
@@ -240,16 +239,28 @@ async def send_checkin(client, task: dict) -> dict:
                     sender = None
         username = ""
         sender_id = None
+        is_bot = None
         if sender is not None:
             username = str(getattr(sender, "username", "") or "").strip().lstrip("@").lower()
             sender_id = getattr(sender, "id", None)
+            raw_bot = getattr(sender, "bot", None)
+            if isinstance(raw_bot, bool):
+                is_bot = raw_bot
         if sender_id is None:
             sender_id = getattr(event, "sender_id", None)
-        matched = (username and reply_from == username) or (
-            sender_id is not None and reply_from == str(sender_id)
+        return username, sender_id, is_bot
+
+    async def sender_matches(event: object, sent: object, expected: str, *, require_after: bool = True) -> bool:
+        if not expected:
+            return False
+        username, sender_id, _ = await get_sender_info(event)
+        matched = (username and expected == username) or (
+            sender_id is not None and expected == str(sender_id)
         )
         if not matched:
             return False
+        if not require_after:
+            return True
         event_id = getattr(event, "id", None)
         sent_id = getattr(sent, "id", None)
         if event_id is not None and sent_id is not None:
@@ -268,9 +279,20 @@ async def send_checkin(client, task: dict) -> dict:
 
     async def matches(event: object, sent: object) -> bool:
         sent_id = getattr(sent, "id", None)
-        if sent_id is not None and getattr(event, "reply_to_msg_id", None) == sent_id:
-            return True
-        return await sender_matches(event, sent)
+        is_reply = sent_id is not None and getattr(event, "reply_to_msg_id", None) == sent_id
+        if reply_from:
+            if is_reply:
+                return await sender_matches(event, sent, reply_from, require_after=False)
+            return await sender_matches(event, sent, reply_from, require_after=True)
+        if is_reply:
+            if inferred_bot:
+                username, _, is_bot = await get_sender_info(event)
+                if username:
+                    return username == inferred_bot
+                return is_bot is not False
+            _, _, is_bot = await get_sender_info(event)
+            return is_bot is not False
+        return False
 
     async def handler(event) -> None:
         if done.is_set():

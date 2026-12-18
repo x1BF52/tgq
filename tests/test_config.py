@@ -133,6 +133,17 @@ class ConfigTests(unittest.TestCase):
         }
         self.assertEqual(config.redact_config(empty_cfg), empty_cfg)
 
+    def test_load_config_corrupt_creates_backup(self):
+        cfg_dir = config.ensure_data_dir()
+        cfg_path = cfg_dir / "config.json"
+        cfg_path.write_text("{corrupt", encoding="utf-8")
+        with mock.patch("sys.stderr"):
+            loaded = config.load_config()
+        self.assertEqual(loaded, config.default_config())
+        bak = cfg_dir / "config.json.bak"
+        self.assertTrue(bak.is_file())
+        self.assertEqual(bak.read_text(encoding="utf-8"), "{corrupt")
+
     def test_validate_task_id(self):
         for task_id in ("a", "A1", "task_1-x", "a" * 32):
             self.assertTrue(config.validate_task_id(task_id), task_id)

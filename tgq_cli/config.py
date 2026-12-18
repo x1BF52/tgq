@@ -5,13 +5,43 @@ import json
 import os
 import re
 import secrets
+import shutil
+import sys
 import tempfile
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone, tzinfo
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX
+    fcntl = None  # type: ignore[assignment]
+
 REDACTED = "***REDACTED***"
 _TASK_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,32}")
+
+
+@contextmanager
+def file_lock(name: str):
+    if fcntl is None:
+        yield
+        return
+    data_dir = ensure_data_dir()
+    lock_path = data_dir / name
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        try:
+            os.chmod(lock_path, 0o600)
+        except OSError:
+            pass
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
 
 
 def get_data_dir() -> Path:
@@ -142,14 +172,33 @@ def _deep_merge(base: dict, override: dict) -> dict:
 
 def load_config() -> dict:
     cfg = default_config()
+    path = _config_path()
     try:
-        with _config_path().open("r", encoding="utf-8") as fh:
+        with path.open("r", encoding="utf-8") as fh:
             loaded = json.load(fh)
-    except (OSError, ValueError, json.JSONDecodeError):
+    except OSError:
+        return cfg
+    except ValueError:
+        _backup_corrupt_file(path)
         return cfg
     if not isinstance(loaded, dict):
+        _backup_corrupt_file(path)
         return cfg
     return _deep_merge(cfg, loaded)
+
+
+def _backup_corrupt_file(path: Path) -> None:
+    try:
+        if path.is_file() and path.stat().st_size > 0:
+            bak = path.with_name(path.name + ".bak")
+            shutil.copy2(path, bak)
+            try:
+                os.chmod(bak, 0o600)
+            except OSError:
+                pass
+            print(f"[警告] {path} 解析失败，已备份至 {bak} 并回退默认配置", file=sys.stderr)
+    except OSError:
+        pass
 
 
 def save_config(cfg: dict) -> None:
@@ -322,19 +371,20 @@ def append_log(line: str, max_bytes: int = 2 * 1024 * 1024) -> None:
     log_path = data_dir / "logs" / "tgq.log"
     payload = (str(line).rstrip("\n") + "\n").encode("utf-8")
     try:
-        if log_path.exists():
-            size = log_path.stat().st_size
-            if size > 0 and max_bytes > 0 and size + len(payload) > max_bytes:
-                os.replace(log_path, log_path.with_name("tgq.log.1"))
-        fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-        try:
-            os.write(fd, payload)
-        finally:
-            os.close(fd)
-        try:
-            os.chmod(log_path, 0o600)
-        except OSError:
-            pass
+        with file_lock("log.lock"):
+            if log_path.exists():
+                size = log_path.stat().st_size
+                if size > 0 and max_bytes > 0 and size + len(payload) > max_bytes:
+                    os.replace(log_path, log_path.with_name("tgq.log.1"))
+            fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            try:
+                os.write(fd, payload)
+            finally:
+                os.close(fd)
+            try:
+                os.chmod(log_path, 0o600)
+            except OSError:
+                pass
     except OSError:
         pass
 

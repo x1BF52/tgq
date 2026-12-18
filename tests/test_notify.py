@@ -550,6 +550,15 @@ class NotifyTests(unittest.TestCase):
             )
         )
 
+    def test_webhook_rejects_userinfo_and_reset_bumps_gen(self):
+        res = notify.send_webhook(
+            {"url": "https://user:pass@example.com/hook"}, "T", "B", {}
+        )
+        self.assertFalse(res["ok"])
+        before = notify._qq_gen
+        notify.reset_qq_cache()
+        self.assertGreater(notify._qq_gen, before)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -299,10 +299,15 @@ def cmd_notify_qq_bind(args) -> int:
         return 1
     qq = cfg.setdefault("notify", {}).setdefault("qqbot", {})
     old_app_id = str(qq.get("app_id") or "")
-    new_app_id = str(result.get("app_id") or "")
-    qq["app_id"] = new_app_id
-    qq["app_secret"] = str(result.get("app_secret") or "")
-    user_openid = str(result.get("user_openid") or "")
+    new_app_id = str(result.get("app_id") or "").strip()
+    new_secret = str(result.get("app_secret") or "").strip()
+    if new_app_id:
+        qq["app_id"] = new_app_id
+    if new_secret:
+        qq["app_secret"] = new_secret
+    else:
+        ui.warn("绑定未返回 AppSecret，保留原有值")
+    user_openid = str(result.get("user_openid") or "").strip()
     scene = str(qq.get("scene") or "c2c")
     if old_app_id and new_app_id and old_app_id != new_app_id and scene == "c2c":
         qq["target"] = ""
@@ -375,7 +380,20 @@ def cmd_log(args) -> int:
 def cmd_config(args) -> int:
     cfg = load_config()
     if args.timezone:
-        cfg["timezone"] = args.timezone.strip()
+        from zoneinfo import ZoneInfo
+
+        new_tz = args.timezone.strip()
+        tz_ok = False
+        try:
+            ZoneInfo(new_tz)
+            tz_ok = True
+        except Exception:
+            if new_tz in ("UTC", "Asia/Shanghai"):
+                tz_ok = True
+        if not tz_ok:
+            ui.err(f"无效时区（或系统缺少 tzdata）: {new_tz}")
+            return 1
+        cfg["timezone"] = new_tz
         save_config(cfg)
         ui.ok(f"时区已设置为 {cfg['timezone']}")
     print(json.dumps(redact_config(cfg), indent=2, ensure_ascii=False))

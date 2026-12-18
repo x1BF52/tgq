@@ -454,6 +454,53 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
         self.assertAlmostEqual(state["tasks"]["t1"]["last_balance"], 0.85)
         self.assertEqual(sent_notifications, [])
 
+    async def test_delay_crossing_midnight_and_invalid_notify_on_and_sci_balance(self):
+        self.assertAlmostEqual(runner.extract_balance("余额：1.5e-3"), 0.0015)
+        self.assertAlmostEqual(runner.extract_balance("余额：$1e3"), 1000.0)
+        self.assertIsNone(runner.extract_balance("余额：$1", "a" * 201))
+
+        times = iter([
+            datetime(2024, 5, 6, 15, 59, tzinfo=timezone.utc),  # 23:59 Asia/Shanghai
+            datetime(2024, 5, 6, 16, 5, tzinfo=timezone.utc),   # 00:05 next day Asia/Shanghai
+        ])
+        sent_notifications = []
+
+        async def sleep_fn(seconds):
+            pass
+
+        async def send_fn(client, task):
+            return {"ok": True, "reply": "ok"}
+
+        def notify_fn(cfg, title, body, event):
+            sent_notifications.append(title)
+            return []
+
+        task = self.make_task(notify_on="bogus", retries=0, delay_min=360, delay_max=360)
+        state = {"tasks": {}}
+        res = await runner.run_task(
+            task, self.make_cfg(), state, client=object(), no_delay=False,
+            sleep_fn=sleep_fn, randint_fn=lambda a, b: 360,
+            send_fn=send_fn, notify_fn=notify_fn, now_fn=lambda: next(times),
+        )
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(state["tasks"]["t1"]["last_ok_date"], "2024-05-07")
+        self.assertEqual(len(sent_notifications), 1)
+
+
+class StateConcurrencyTests(unittest.TestCase):
+    def test_persist_task_state_merges_without_overwriting_other_tasks(self):
+        import os, tempfile
+        from tgq_cli import config
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {"TGQ_HOME": tmp}):
+                runner._persist_task_state({"tasks": {}}, "t1", {"status": "ok", "last_ok_date": "2024-05-06"})
+                # Stale snapshot without t1
+                runner._persist_task_state({"tasks": {}}, "t2", {"status": "ok", "last_ok_date": "2024-05-06"})
+                loaded = config.load_state()
+                self.assertIn("t1", loaded["tasks"])
+                self.assertIn("t2", loaded["tasks"])
+
 
 if __name__ == "__main__":
     unittest.main()

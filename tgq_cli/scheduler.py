@@ -90,6 +90,8 @@ def build_cron_lines(
 ) -> list[str]:
     target_data_dir = Path(data_dir) if data_dir is not None else get_data_dir()
     binary = tgq_bin if tgq_bin is not None else find_tgq_bin()
+    if any(ch in str(target_data_dir) or ch in str(binary) for ch in ("\n", "\r")):
+        raise ValueError("TGQ_HOME 或 tgq 路径不能包含换行符")
     tasks = cfg.get("tasks") if isinstance(cfg, dict) else None
     if not isinstance(tasks, list):
         return []
@@ -119,14 +121,20 @@ def merge_crontab(existing: str, block_lines: list[str]) -> str:
     for line in (existing or "").splitlines():
         stripped = line.strip()
         if stripped == BLOCK_START:
+            if in_block:
+                raise ValueError("crontab 中存在嵌套或未闭合的 tgq 标记块")
             in_block = True
             continue
         if stripped == BLOCK_END:
+            if not in_block:
+                raise ValueError("crontab 中存在多余的 tgq 结束标记")
             in_block = False
             continue
         if in_block:
             continue
         kept.append(line)
+    if in_block:
+        raise ValueError("crontab 中的 tgq 标记块缺少结束标记 (# <<< tgq <<<)")
     if block_lines:
         kept.append(BLOCK_START)
         kept.extend(str(line) for line in block_lines)

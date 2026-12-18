@@ -95,7 +95,7 @@ bash install.sh --uninstall
 
 1. 执行 `tgq notify qq-bind`，或在菜单「5. 推送设置 → 2. QQ 官方机器人 → 6. 链接一键绑定」
 2. 终端会打印可点击的绑定 URL，用手机 QQ 打开并完成绑定
-3. 工具轮询绑定结果，使用 AES-256-GCM 解密返回的 AppSecret，自动写入 `app_id` / `app_secret`（`c2c` 场景且未填 target 时会顺便填入返回的 `user_openid`）
+3. 工具轮询绑定结果，使用 AES-256-GCM 解密返回的 AppSecret，自动写入 `app_id` / `app_secret` 并启用（`c2c` 场景下会自动更新为返回的 `user_openid`；更换机器人时自动清理旧 `target`）
 
 > 链接绑定需要 `cryptography`。未安装时会提示 `pip install cryptography`，不会影响其他功能。
 
