@@ -1,0 +1,514 @@
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import re
+import subprocess
+import sys
+
+from . import __version__, qqbot_qr, scheduler, tg_client, ui
+from .config import (
+    find_task,
+    generate_task_id,
+    get_install_dir,
+    load_config,
+    make_task,
+    read_log_tail,
+    redact_config,
+    save_config,
+    save_state,
+    load_state,
+    validate_task_id,
+)
+
+
+def _parse_chat_id(raw: str):
+    text = str(raw or "").strip()
+    if re.fullmatch(r"-?\d+", text):
+        try:
+            return int(text)
+        except ValueError:
+            return text
+    return text
+
+
+def _ensure_telegram_config(cfg: dict) -> None:
+    tg = cfg.setdefault("telegram", {})
+    if not tg.get("api_id"):
+        raw = ui.ask("api_id（my.telegram.org 获取）")
+        try:
+            api_id = int(raw)
+            if api_id <= 0:
+                raise ValueError
+        except ValueError as exc:
+            raise RuntimeError("api_id 必须是正整数") from exc
+        tg["api_id"] = api_id
+    if not tg.get("api_hash"):
+        tg["api_hash"] = (ui.ask_secret("api_hash") or "").strip()
+        if not tg.get("api_hash"):
+            raise RuntimeError("api_hash 不能为空")
+    if not tg.get("phone"):
+        tg["phone"] = ui.ask("手机号（含国家码，如 +8613800000000）", "").strip()
+    save_config(cfg)
+
+
+def cmd_login(args) -> int:
+    cfg = load_config()
+    _ensure_telegram_config(cfg)
+    try:
+        display = asyncio.run(
+            tg_client.login_interactive(
+                cfg,
+                ask_fn=ui.ask,
+                ask_secret_fn=ui.ask_secret,
+                info_fn=ui.info,
+                ok_fn=ui.ok,
+            )
+        )
+    except Exception as exc:
+        ui.err(f"登录失败: {exc}")
+        return 1
+    cfg.setdefault("telegram", {})["user_info"] = display
+    save_config(cfg)
+    return 0
+
+
+def cmd_logout(args) -> int:
+    cfg = load_config()
+    try:
+        asyncio.run(tg_client.logout(cfg))
+    except Exception as exc:
+        ui.err(f"退出登录失败: {exc}")
+        return 1
+    cfg.setdefault("telegram", {})["user_info"] = ""
+    save_config(cfg)
+    ui.ok("已退出登录并删除本地会话")
+    return 0
+
+
+def cmd_status(args) -> int:
+    cfg = load_config()
+    try:
+        logged_in, display = asyncio.run(tg_client.get_login_status(cfg))
+    except Exception as exc:
+        ui.err(f"检查状态失败: {exc}")
+        return 1
+    if logged_in:
+        cfg.setdefault("telegram", {})["user_info"] = display
+        save_config(cfg)
+        ui.ok(f"在线: {display}")
+        return 0
+    ui.warn(f"未登录: {display}")
+    return 1
+
+
+def cmd_groups(args) -> int:
+    cfg = load_config()
+    try:
+        groups = asyncio.run(tg_client.list_groups(cfg, limit=args.limit))
+    except Exception as exc:
+        ui.err(f"获取群列表失败: {exc}")
+        return 1
+    if not groups:
+        ui.info("未找到群组/超级群")
+        return 0
+    for index, group in enumerate(groups, 1):
+        username = f" @{group.get('username')}" if group.get("username") else ""
+        kind = "频道" if group.get("is_channel") else "群组"
+        print(f" {index:>2}. [{kind}] {group.get('title', '')} ({group.get('id')}){username}")
+    return 0
+
+
+def cmd_ls(args) -> int:
+    cfg = load_config()
+    from .menu import print_tasks
+
+    print_tasks(cfg)
+    return 0
+
+
+def cmd_add(args) -> int:
+    cfg = load_config()
+    tasks = cfg.setdefault("tasks", [])
+    existing_ids = {str(task.get("id")) for task in tasks if isinstance(task, dict)}
+    raw_chat = args.chat
+    if not raw_chat:
+        raw_chat = ui.ask("目标群 ID 或 @username")
+    if not str(raw_chat or "").strip():
+        ui.err("目标群不能为空")
+        return 1
+    chat_id = _parse_chat_id(raw_chat)
+    name = args.name or ui.ask("任务名称", str(chat_id))
+    if args.id:
+        if not validate_task_id(args.id):
+            ui.err("任务 ID 只能包含字母、数字、下划线和短横线，长度 1~32")
+            return 1
+        if args.id in existing_ids:
+            ui.err(f"任务 ID 已存在: {args.id}")
+            return 1
+        task_id = args.id
+    else:
+        task_id = generate_task_id(existing_ids)
+    cron = (args.cron or "5 8 * * *").strip()
+    if not scheduler.validate_cron(cron):
+        ui.err("cron 表达式无效（需要标准 5 段）")
+        return 1
+    notify_on = str(args.notify_on or "all").strip().lower()
+    if notify_on not in ("all", "fail", "none"):
+        ui.err("notify_on 只能是 all / fail / none")
+        return 1
+    task = make_task(
+        task_id=task_id,
+        name=name,
+        chat_id=chat_id,
+        chat_title=args.title or "",
+        command=args.command or "/checkin@HyVPS_Bot",
+        cron=cron,
+        delay_min=args.delay_min,
+        delay_max=args.delay_max,
+        wait_reply=args.wait_reply,
+        reply_from=args.reply_from or "",
+        retries=args.retries,
+        retry_delay=args.retry_delay,
+        enabled=not args.disabled,
+        notify_on=notify_on,
+    )
+    tasks.append(task)
+    save_config(cfg)
+    ui.ok(f"已添加任务 {task_id}: {name}")
+    if args.sync:
+        try:
+            lines = scheduler.sync_crontab(cfg)
+            ui.ok(f"已同步 crontab，共 {len(lines)} 条")
+        except Exception as exc:
+            ui.err(f"同步 crontab 失败: {exc}")
+            return 1
+    else:
+        ui.info("提示：运行 tgq cron sync 可同步定时任务到 crontab")
+    return 0
+
+
+def cmd_rm(args) -> int:
+    cfg = load_config()
+    task = find_task(cfg, args.key)
+    if not task:
+        ui.err(f"未找到任务: {args.key}")
+        return 1
+    cfg["tasks"] = [item for item in (cfg.get("tasks") or []) if item is not task]
+    save_config(cfg)
+    try:
+        state = load_state()
+        state_tasks = state.get("tasks") if isinstance(state.get("tasks"), dict) else {}
+        if str(task.get("id")) in state_tasks:
+            state_tasks.pop(str(task.get("id")), None)
+            save_state(state)
+    except Exception:
+        pass
+    ui.ok(f"已删除任务 {task.get('id')} ({task.get('name')})")
+    ui.info("提示：运行 tgq cron sync 更新定时任务")
+    return 0
+
+
+def cmd_enable(args, enabled: bool) -> int:
+    cfg = load_config()
+    task = find_task(cfg, args.key)
+    if not task:
+        ui.err(f"未找到任务: {args.key}")
+        return 1
+    task["enabled"] = enabled
+    save_config(cfg)
+    ui.ok(f"任务 {task.get('id')} 已{'启用' if enabled else '停用'}")
+    ui.info("提示：运行 tgq cron sync 更新定时任务")
+    return 0
+
+
+def cmd_run(args) -> int:
+    cfg = load_config()
+    targets = list(args.targets or [])
+    run_all = False
+    task_ids = None
+    if not targets or "all" in targets:
+        run_all = True
+    else:
+        for key in targets:
+            if not find_task(cfg, str(key)):
+                ui.err(f"未找到任务: {key}")
+                return 1
+        task_ids = targets
+    from . import runner
+    from .menu import print_run_results
+
+    try:
+        results = asyncio.run(
+            runner.run_tasks(
+                cfg,
+                task_ids,
+                run_all=run_all,
+                force=bool(args.force),
+                no_delay=bool(args.no_delay),
+            )
+        )
+    except Exception as exc:
+        ui.err(f"执行失败: {exc}")
+        return 1
+    print_run_results(results)
+    return 0 if all(res.get("status") in ("ok", "skipped") for res in results) else 1
+
+
+def cmd_notify_test(args) -> int:
+    cfg = load_config()
+    from .menu import _print_push_results, send_test_push
+
+    channel = args.channel or "all"
+    results = send_test_push(cfg, channel)
+    _print_push_results(results)
+    if not results:
+        return 1
+    return 0 if all(item.get("ok") for item in results) else 1
+
+
+def cmd_notify_qq_bind(args) -> int:
+    cfg = load_config()
+    if not qqbot_qr.has_crypto():
+        ui.err("缺少 cryptography 依赖，无法解密绑定结果。请执行: pip install cryptography")
+        return 1
+    ui.info("即将创建 QQ 机器人绑定任务，请在手机 QQ 中打开链接完成绑定...")
+
+    def on_url(url: str) -> None:
+        print()
+        ui.ok("请在手机 QQ 中打开以下链接完成绑定：")
+        print("  " + ui.cyan(url))
+        print()
+
+    def on_expired() -> None:
+        ui.warn("绑定链接已过期，正在刷新...")
+
+    def on_error(exc: Exception, count: int) -> None:
+        ui.warn(f"轮询失败（第 {count} 次）: {exc}")
+
+    try:
+        result = qqbot_qr.qr_connect(on_url=on_url, on_expired=on_expired, on_error=on_error)
+    except KeyboardInterrupt:
+        ui.warn("已取消绑定")
+        return 130
+    except Exception as exc:
+        ui.err(f"绑定失败: {exc}")
+        return 1
+    qq = cfg.setdefault("notify", {}).setdefault("qqbot", {})
+    qq["app_id"] = str(result.get("app_id") or "")
+    qq["app_secret"] = str(result.get("app_secret") or "")
+    if result.get("user_openid") and str(qq.get("scene") or "c2c") == "c2c" and not qq.get("target"):
+        qq["target"] = str(result.get("user_openid"))
+    save_config(cfg)
+    ui.ok("QQ 机器人绑定成功，已保存 AppID / AppSecret")
+    print(f"  AppID: {qq['app_id']}")
+    if result.get("user_openid"):
+        print(f"  User OpenID: {result['user_openid']}")
+    return 0
+
+
+def cmd_cron(args) -> int:
+    cfg = load_config()
+    action = args.cron_cmd
+    if action == "sync":
+        try:
+            lines = scheduler.sync_crontab(cfg)
+        except Exception as exc:
+            ui.err(f"同步 crontab 失败: {exc}")
+            return 1
+        ui.ok(f"已同步 crontab，共 {len(lines)} 条 tgq 定时任务")
+        return 0
+    if action == "rm":
+        try:
+            scheduler.remove_crontab()
+        except Exception as exc:
+            ui.err(f"清除 crontab 失败: {exc}")
+            return 1
+        ui.ok("已清除全部 tgq 定时任务")
+        return 0
+    if action == "show":
+        print(f"配置时区: {cfg.get('timezone') or 'Asia/Shanghai'}")
+        print(f"系统时区: {scheduler.system_tz_label()}")
+        ui.warn("crontab 不写 CRON_TZ；Alpine BusyBox crond 使用系统时区。")
+        try:
+            block = scheduler.get_current_block()
+            synced = scheduler.is_synced(cfg)
+        except Exception as exc:
+            ui.err(f"读取 crontab 失败: {exc}")
+            return 1
+        print(f"同步状态: {'已同步' if synced else '未同步'}")
+        if block:
+            print(scheduler.BLOCK_START)
+            for line in block:
+                print(line)
+            print(scheduler.BLOCK_END)
+        else:
+            ui.info("当前没有 tgq 定时任务块")
+        return 0
+    ui.err("未知 cron 子命令")
+    return 1
+
+
+def cmd_log(args) -> int:
+    tail = read_log_tail(args.lines)
+    if tail:
+        print(tail)
+    else:
+        ui.info("暂无日志")
+    return 0
+
+
+def cmd_config(args) -> int:
+    cfg = load_config()
+    if args.timezone:
+        cfg["timezone"] = args.timezone.strip()
+        save_config(cfg)
+        ui.ok(f"时区已设置为 {cfg['timezone']}")
+    print(json.dumps(redact_config(cfg), indent=2, ensure_ascii=False))
+    return 0
+
+
+def cmd_update(args) -> int:
+    install_sh = get_install_dir() / "install.sh"
+    if not install_sh.exists():
+        ui.err(f"未找到安装脚本: {install_sh}")
+        return 1
+    proc = subprocess.run(["bash", str(install_sh), "--update"], check=False)
+    return int(proc.returncode)
+
+
+def cmd_uninstall(args) -> int:
+    install_sh = get_install_dir() / "install.sh"
+    if not install_sh.exists():
+        ui.err(f"未找到安装脚本: {install_sh}")
+        return 1
+    command = ["bash", str(install_sh), "--uninstall"]
+    if args.yes:
+        command.append("--yes")
+    proc = subprocess.run(command, check=False)
+    return int(proc.returncode)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="tgq",
+        description="轻量 Telegram 个人号定时签到 CLI 管理工具",
+    )
+    parser.add_argument("-v", "--version", action="version", version=f"tgq {__version__}")
+    subparsers = parser.add_subparsers(dest="command")
+
+    p_login = subparsers.add_parser("login", help="配置并登录 Telegram")
+    p_login.set_defaults(func=cmd_login)
+
+    p_logout = subparsers.add_parser("logout", help="退出 Telegram 登录")
+    p_logout.set_defaults(func=cmd_logout)
+
+    p_status = subparsers.add_parser("status", help="检查 Telegram 在线状态")
+    p_status.set_defaults(func=cmd_status)
+
+    p_groups = subparsers.add_parser("groups", help="查看群组列表")
+    p_groups.add_argument("--limit", type=int, default=50)
+    p_groups.set_defaults(func=cmd_groups)
+
+    p_ls = subparsers.add_parser("ls", help="列出签到任务")
+    p_ls.set_defaults(func=cmd_ls)
+
+    p_add = subparsers.add_parser("add", help="添加签到任务")
+    p_add.add_argument("--id", default=None)
+    p_add.add_argument("--name", default="")
+    p_add.add_argument("--chat", default="")
+    p_add.add_argument("--title", default="")
+    p_add.add_argument("--command", default="/checkin@HyVPS_Bot")
+    p_add.add_argument("--cron", default="5 8 * * *")
+    p_add.add_argument("--delay-min", type=int, default=0)
+    p_add.add_argument("--delay-max", type=int, default=1800)
+    p_add.add_argument("--wait-reply", type=int, default=15)
+    p_add.add_argument("--reply-from", default="")
+    p_add.add_argument("--retries", type=int, default=1)
+    p_add.add_argument("--retry-delay", type=int, default=120)
+    p_add.add_argument("--notify-on", default="all")
+    p_add.add_argument("--disabled", action="store_true")
+    p_add.add_argument("--sync", action="store_true")
+    p_add.set_defaults(func=cmd_add)
+
+    p_rm = subparsers.add_parser("rm", help="删除签到任务")
+    p_rm.add_argument("key", help="任务序号 / ID / 名称")
+    p_rm.set_defaults(func=cmd_rm)
+
+    p_enable = subparsers.add_parser("enable", help="启用任务")
+    p_enable.add_argument("key", help="任务序号 / ID / 名称")
+    p_enable.set_defaults(func=lambda args: cmd_enable(args, True))
+
+    p_disable = subparsers.add_parser("disable", help="停用任务")
+    p_disable.add_argument("key", help="任务序号 / ID / 名称")
+    p_disable.set_defaults(func=lambda args: cmd_enable(args, False))
+
+    p_run = subparsers.add_parser("run", help="立即执行签到任务")
+    p_run.add_argument("targets", nargs="*", help="任务序号 / ID / 名称，或 all")
+    p_run.add_argument("--force", action="store_true", help="忽略今日已签到记录")
+    p_run.add_argument("--no-delay", action="store_true", help="跳过随机延迟")
+    p_run.set_defaults(func=cmd_run)
+
+    p_notify = subparsers.add_parser("notify", help="推送测试与 QQ 绑定")
+    notify_sub = p_notify.add_subparsers(dest="notify_cmd", required=True)
+    p_notify_test = notify_sub.add_parser("test", help="发送测试推送")
+    p_notify_test.add_argument(
+        "channel",
+        nargs="?",
+        default="all",
+        help="all / tg_saved / tg / qqbot / webhook",
+    )
+    p_notify_test.set_defaults(func=cmd_notify_test)
+    p_notify_bind = notify_sub.add_parser("qq-bind", help="链接绑定 QQ 官方机器人")
+    p_notify_bind.set_defaults(func=cmd_notify_qq_bind)
+
+    p_cron = subparsers.add_parser("cron", help="管理 crontab 定时任务")
+    cron_sub = p_cron.add_subparsers(dest="cron_cmd", required=True)
+    for action in ("sync", "rm", "show"):
+        p_action = cron_sub.add_parser(action, help=f"cron {action}")
+        p_action.set_defaults(func=cmd_cron)
+
+    p_log = subparsers.add_parser("log", help="查看最近日志")
+    p_log.add_argument("--lines", type=int, default=50)
+    p_log.set_defaults(func=cmd_log)
+
+    p_config = subparsers.add_parser("config", help="查看脱敏配置")
+    p_config.add_argument("--timezone", default=None, help="设置时区")
+    p_config.set_defaults(func=cmd_config)
+
+    p_update = subparsers.add_parser("update", help="更新 tgq")
+    p_update.set_defaults(func=cmd_update)
+
+    p_uninstall = subparsers.add_parser("uninstall", help="卸载 tgq")
+    p_uninstall.add_argument("--yes", action="store_true")
+    p_uninstall.set_defaults(func=cmd_uninstall)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if not getattr(args, "command", None):
+        try:
+            from . import menu
+
+            menu.run_menu()
+            return 0
+        except (KeyboardInterrupt, ui.UserCancelled):
+            print()
+            return 130
+    try:
+        return int(args.func(args))
+    except (KeyboardInterrupt, ui.UserCancelled):
+        print()
+        ui.warn("已取消")
+        return 130
+    except Exception as exc:
+        ui.err(str(exc))
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

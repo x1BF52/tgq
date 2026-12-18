@@ -1,0 +1,385 @@
+import unittest
+from datetime import datetime, timezone
+from unittest import mock
+
+from tgq_cli import runner
+
+
+class FloodWaitError(Exception):
+    def __init__(self, seconds):
+        super().__init__(f"flood {seconds}")
+        self.seconds = seconds
+
+
+class RunnerTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self._save_patcher = mock.patch("tgq_cli.runner.save_state")
+        self._log_patcher = mock.patch("tgq_cli.runner.append_log")
+        self.mock_save = self._save_patcher.start()
+        self.mock_log = self._log_patcher.start()
+        self.addCleanup(self._save_patcher.stop)
+        self.addCleanup(self._log_patcher.stop)
+        self.now = datetime(2024, 5, 6, 12, 0, tzinfo=timezone.utc)
+        self.today = runner.today_str("Asia/Shanghai", self.now)
+
+    def make_task(self, **overrides):
+        task = {
+            "id": "t1",
+            "name": "Checkin",
+            "chat_id": 123,
+            "chat_title": "Chat",
+            "command": "/checkin",
+            "delay_min": 0,
+            "delay_max": 0,
+            "retries": 1,
+            "retry_delay": 5,
+            "notify_on": "none",
+        }
+        task.update(overrides)
+        return task
+
+    def make_cfg(self):
+        return {"timezone": "Asia/Shanghai", "notify": {}}
+
+    async def test_skip_when_already_succeeded_today(self):
+        task = self.make_task(delay_min=5, delay_max=10)
+        state = {"tasks": {"t1": {"last_date": self.today, "status": "ok"}}}
+        send_calls = []
+        sleep_calls = []
+
+        async def send_fn(client, task):
+            send_calls.append(task)
+            return {"ok": True, "reply": "should not run"}
+
+        async def sleep_fn(seconds):
+            sleep_calls.append(seconds)
+
+        result = await runner.run_task(
+            task,
+            self.make_cfg(),
+            state,
+            client=object(),
+            force=False,
+            no_delay=False,
+            sleep_fn=sleep_fn,
+            randint_fn=lambda lo, hi: 7,
+            send_fn=send_fn,
+            now_fn=lambda: self.now,
+        )
+        self.assertEqual(result["status"], "skipped")
+        self.assertEqual(result["reason"], "already_checked_in_today")
+        self.assertEqual(send_calls, [])
+        self.assertEqual(sleep_calls, [])
+        self.mock_save.assert_not_called()
+
+    async def test_force_skips_idempotence_and_delay(self):
+        task = self.make_task(delay_min=5, delay_max=10)
+        state = {"tasks": {"t1": {"last_date": self.today, "status": "ok"}}}
+        send_calls = []
+        sleep_calls = []
+        randint_calls = []
+
+        async def send_fn(client, task):
+            send_calls.append(task)
+            return {"ok": True, "reply": "fresh"}
+
+        async def sleep_fn(seconds):
+            sleep_calls.append(seconds)
+
+        def randint_fn(lo, hi):
+            randint_calls.append((lo, hi))
+            return 7
+
+        result = await runner.run_task(
+            task,
+            self.make_cfg(),
+            state,
+            client=object(),
+            force=True,
+            no_delay=False,
+            sleep_fn=sleep_fn,
+            randint_fn=randint_fn,
+            send_fn=send_fn,
+            now_fn=lambda: self.now,
+        )
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["reply"], "fresh")
+        self.assertEqual(len(send_calls), 1)
+        self.assertEqual(sleep_calls, [])
+        self.assertEqual(randint_calls, [])
+        self.assertEqual(state["tasks"]["t1"]["last_date"], self.today)
+        self.assertEqual(state["tasks"]["t1"]["status"], "ok")
+        self.mock_save.assert_called_once()
+
+    async def test_no_delay_skips_delay_but_keeps_idempotence(self):
+        task = self.make_task(delay_min=5, delay_max=10)
+        send_calls = []
+        sleep_calls = []
+        randint_calls = []
+
+        async def send_fn(client, task):
+            send_calls.append(task)
+            return {"ok": True, "reply": ""}
+
+        async def sleep_fn(seconds):
+            sleep_calls.append(seconds)
+
+        def randint_fn(lo, hi):
+            randint_calls.append((lo, hi))
+            return 7
+
+        state = {"tasks": {"t1": {"last_date": self.today, "status": "ok"}}}
+        skipped = await runner.run_task(
+            task,
+            self.make_cfg(),
+            state,
+            client=object(),
+            force=False,
+            no_delay=True,
+            sleep_fn=sleep_fn,
+            randint_fn=randint_fn,
+            send_fn=send_fn,
+            now_fn=lambda: self.now,
+        )
+        self.assertEqual(skipped["status"], "skipped")
+        self.assertEqual(send_calls, [])
+        self.assertEqual(sleep_calls, [])
+
+        state2 = {"tasks": {}}
+        ran = await runner.run_task(
+            task,
+            self.make_cfg(),
+            state2,
+            client=object(),
+            force=False,
+            no_delay=True,
+            sleep_fn=sleep_fn,
+            randint_fn=randint_fn,
+            send_fn=send_fn,
+            now_fn=lambda: self.now,
+        )
+        self.assertEqual(ran["status"], "ok")
+        self.assertEqual(len(send_calls), 1)
+        self.assertEqual(sleep_calls, [])
+        self.assertEqual(randint_calls, [])
+
+    async def test_retries_on_temporary_exception_then_succeeds(self):
+        task = self.make_task(retries=2, retry_delay=5)
+        state = {"tasks": {}}
+        attempts = []
+        sleep_calls = []
+
+        async def send_fn(client, task):
+            attempts.append(1)
+            if len(attempts) < 3:
+                raise RuntimeError(f"temp {len(attempts)}")
+            return {"ok": True, "reply": "finally"}
+
+        async def sleep_fn(seconds):
+            sleep_calls.append(seconds)
+
+        result = await runner.run_task(
+            task,
+            self.make_cfg(),
+            state,
+            client=object(),
+            no_delay=True,
+            sleep_fn=sleep_fn,
+            randint_fn=lambda lo, hi: 0,
+            send_fn=send_fn,
+            now_fn=lambda: self.now,
+        )
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["reply"], "finally")
+        self.assertEqual(len(attempts), 3)
+        self.assertEqual(sleep_calls, [5, 5])
+        self.assertEqual(state["tasks"]["t1"]["last_date"], self.today)
+        self.assertEqual(state["tasks"]["t1"]["status"], "ok")
+
+    async def test_floodwait_small_waits_and_retries(self):
+        task = self.make_task(retries=1, retry_delay=99)
+        state = {"tasks": {}}
+        attempts = []
+        sleep_calls = []
+
+        async def send_fn(client, task):
+            attempts.append(1)
+            if len(attempts) == 1:
+                raise FloodWaitError(30)
+            return {"ok": True, "reply": "after flood"}
+
+        async def sleep_fn(seconds):
+            sleep_calls.append(seconds)
+
+        result = await runner.run_task(
+            task,
+            self.make_cfg(),
+            state,
+            client=object(),
+            no_delay=True,
+            sleep_fn=sleep_fn,
+            randint_fn=lambda lo, hi: 0,
+            send_fn=send_fn,
+            now_fn=lambda: self.now,
+        )
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["reply"], "after flood")
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(sleep_calls, [31])
+
+    async def test_floodwait_large_fails_without_retry(self):
+        task = self.make_task(retries=3, retry_delay=1)
+        state = {"tasks": {}}
+        attempts = []
+        sleep_calls = []
+
+        async def send_fn(client, task):
+            attempts.append(1)
+            raise FloodWaitError(120)
+
+        async def sleep_fn(seconds):
+            sleep_calls.append(seconds)
+
+        result = await runner.run_task(
+            task,
+            self.make_cfg(),
+            state,
+            client=object(),
+            no_delay=True,
+            sleep_fn=sleep_fn,
+            randint_fn=lambda lo, hi: 0,
+            send_fn=send_fn,
+            now_fn=lambda: self.now,
+        )
+        self.assertEqual(result["status"], "failed")
+        self.assertIn("120", result["error"])
+        self.assertEqual(len(attempts), 1)
+        self.assertEqual(sleep_calls, [])
+
+    async def test_notification_failure_does_not_affect_ok_status(self):
+        task = self.make_task(notify_on="all", retries=0)
+
+        async def send_fn(client, task):
+            return {"ok": True, "reply": "checked"}
+
+        async def sleep_fn(seconds):
+            pass
+
+        state = {"tasks": {}}
+
+        def notify_fail(cfg, title, body, event):
+            return [{"channel": "qqbot", "ok": False, "error": "down"}]
+
+        result = await runner.run_task(
+            task,
+            self.make_cfg(),
+            state,
+            client=object(),
+            no_delay=True,
+            sleep_fn=sleep_fn,
+            send_fn=send_fn,
+            notify_fn=notify_fail,
+            now_fn=lambda: self.now,
+        )
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["reply"], "checked")
+        self.assertEqual(
+            result["notifications"],
+            [{"channel": "qqbot", "ok": False, "error": "down"}],
+        )
+
+        state2 = {"tasks": {}}
+
+        def notify_raise(cfg, title, body, event):
+            raise RuntimeError("notify boom")
+
+        result2 = await runner.run_task(
+            task,
+            self.make_cfg(),
+            state2,
+            client=object(),
+            no_delay=True,
+            sleep_fn=sleep_fn,
+            send_fn=send_fn,
+            notify_fn=notify_raise,
+            now_fn=lambda: self.now,
+        )
+        self.assertEqual(result2["status"], "ok")
+        self.assertEqual(result2["reply"], "checked")
+        self.assertEqual(result2["notifications"], [])
+
+    async def test_failure_preserves_last_success_date(self):
+        task = self.make_task(retries=0)
+        state = {
+            "tasks": {
+                "t1": {
+                    "last_date": self.today,
+                    "status": "ok",
+                    "reply": "old",
+                }
+            }
+        }
+        attempts = []
+
+        async def send_fn(client, task):
+            attempts.append(1)
+            raise RuntimeError("failed now")
+
+        async def sleep_fn(seconds):
+            pass
+
+        result = await runner.run_task(
+            task,
+            self.make_cfg(),
+            state,
+            client=object(),
+            force=True,
+            no_delay=True,
+            sleep_fn=sleep_fn,
+            send_fn=send_fn,
+            now_fn=lambda: self.now,
+        )
+        self.assertEqual(result["status"], "failed")
+        self.assertIn("failed now", result["error"])
+        self.assertEqual(len(attempts), 1)
+        entry = state["tasks"]["t1"]
+        self.assertEqual(entry["last_date"], self.today)
+        self.assertEqual(entry["last_ok_date"], self.today)
+        self.assertEqual(entry["status"], "failed")
+        self.mock_save.assert_called_once()
+
+        # Subsequent non-force run today should still skip because today already succeeded.
+        skipped = await runner.run_task(
+            task,
+            self.make_cfg(),
+            state,
+            client=object(),
+            force=False,
+            no_delay=True,
+            send_fn=send_fn,
+            now_fn=lambda: self.now,
+        )
+        self.assertEqual(skipped["status"], "skipped")
+        self.assertEqual(len(attempts), 1)
+
+    def test_extract_message_text_prefers_raw_text_over_message_object(self):
+        from types import SimpleNamespace
+        from tgq_cli.tg_client import _extract_message_text
+
+        class FakeMessage:
+            def __init__(self, body):
+                self.message = body
+
+            def __str__(self):
+                return f"Message(message={self.message!r})"
+
+        ev1 = SimpleNamespace(raw_text="签到成功!", message=FakeMessage("签到成功!"))
+        self.assertEqual(_extract_message_text(ev1), "签到成功!")
+        ev2 = SimpleNamespace(message=FakeMessage("仅内层文本"))
+        self.assertEqual(_extract_message_text(ev2), "仅内层文本")
+        ev3 = SimpleNamespace(message="纯字符串")
+        self.assertEqual(_extract_message_text(ev3), "纯字符串")
+
+
+if __name__ == "__main__":
+    unittest.main()

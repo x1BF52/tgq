@@ -1,0 +1,227 @@
+from __future__ import annotations
+
+import os
+import shlex
+import shutil
+import subprocess
+import time
+from pathlib import Path
+
+from .config import ensure_data_dir, get_data_dir, get_install_dir, validate_task_id
+
+BLOCK_START = "# >>> tgq >>>"
+BLOCK_END = "# <<< tgq <<<"
+
+_CRON_MONTHS = {
+    "jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
+    "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12,
+}
+_CRON_DOWS = {
+    "sun": 0, "mon": 1, "tue": 2, "wed": 3, "thu": 4, "fri": 5, "sat": 6,
+}
+_CRON_FIELDS = (
+    (0, 59, None),
+    (0, 23, None),
+    (1, 31, None),
+    (1, 12, _CRON_MONTHS),
+    (0, 7, _CRON_DOWS),
+)
+
+
+def _parse_cron_atom(atom: str, lo: int, hi: int, names: dict[str, int] | None) -> int | None:
+    if atom.isdigit():
+        val = int(atom)
+        return val if lo <= val <= hi else None
+    if names is not None:
+        return names.get(atom.lower())
+    return None
+
+
+def _valid_cron_field(field: str, lo: int, hi: int, names: dict[str, int] | None) -> bool:
+    if not field:
+        return False
+    for item in field.split(","):
+        if not item:
+            return False
+        if "/" in item:
+            parts = item.split("/")
+            if len(parts) != 2 or not parts[1].isdigit() or int(parts[1]) <= 0:
+                return False
+            base = parts[0]
+        else:
+            base = item
+        if base == "*":
+            continue
+        if "-" in base:
+            bounds = base.split("-")
+            if len(bounds) != 2:
+                return False
+            start = _parse_cron_atom(bounds[0], lo, hi, names)
+            end = _parse_cron_atom(bounds[1], lo, hi, names)
+            if start is None or end is None or start > end:
+                return False
+            continue
+        if _parse_cron_atom(base, lo, hi, names) is None:
+            return False
+    return True
+
+
+def validate_cron(expr: str) -> bool:
+    if not isinstance(expr, str):
+        return False
+    parts = expr.strip().split()
+    if len(parts) != 5:
+        return False
+    return all(_valid_cron_field(part, lo, hi, names) for part, (lo, hi, names) in zip(parts, _CRON_FIELDS))
+
+
+def find_tgq_bin() -> str:
+    found = shutil.which("tgq")
+    if found:
+        return found
+    return str(get_install_dir() / "tgq")
+
+
+def build_cron_lines(
+    cfg: dict,
+    *,
+    tgq_bin: str | None = None,
+    data_dir: Path | None = None,
+) -> list[str]:
+    target_data_dir = Path(data_dir) if data_dir is not None else get_data_dir()
+    binary = tgq_bin if tgq_bin is not None else find_tgq_bin()
+    tasks = cfg.get("tasks") if isinstance(cfg, dict) else None
+    if not isinstance(tasks, list):
+        return []
+    lines: list[str] = []
+    for task in tasks:
+        if not isinstance(task, dict):
+            continue
+        if not task.get("enabled", False):
+            continue
+        task_id = str(task.get("id") or "")
+        cron = str(task.get("cron") or "").strip()
+        if not validate_task_id(task_id) or not validate_cron(cron):
+            continue
+        cron_log = target_data_dir / "logs" / "cron.log"
+        cmd = (
+            f"TGQ_HOME={shlex.quote(str(target_data_dir))} "
+            f"{shlex.quote(binary)} run {shlex.quote(task_id)} "
+            f">> {shlex.quote(str(cron_log))} 2>&1"
+        ).replace("%", r"\%")
+        lines.append(f"{cron} {cmd}")
+    return lines
+
+
+def merge_crontab(existing: str, block_lines: list[str]) -> str:
+    kept: list[str] = []
+    in_block = False
+    for line in (existing or "").splitlines():
+        stripped = line.strip()
+        if stripped == BLOCK_START:
+            in_block = True
+            continue
+        if stripped == BLOCK_END:
+            in_block = False
+            continue
+        if in_block:
+            continue
+        kept.append(line)
+    if block_lines:
+        kept.append(BLOCK_START)
+        kept.extend(str(line) for line in block_lines)
+        kept.append(BLOCK_END)
+    text = "\n".join(kept).rstrip("\n")
+    return f"{text}\n" if text else ""
+
+
+def read_crontab() -> str:
+    try:
+        proc = subprocess.run(["crontab", "-l"], capture_output=True, text=True)
+    except FileNotFoundError as exc:
+        raise RuntimeError("未找到 crontab 命令，请先安装 cron / cronie") from exc
+    except OSError as exc:
+        raise RuntimeError(f"无法执行 crontab: {exc}") from exc
+    if proc.returncode != 0:
+        stderr = (proc.stderr or "").strip()
+        lower = stderr.lower()
+        if "no crontab for" in lower or ("can't open" in lower and "no such file" in lower):
+            return ""
+        raise RuntimeError(f"crontab -l 失败: {stderr or proc.returncode}")
+    return proc.stdout or ""
+
+
+def write_crontab(text: str) -> None:
+    try:
+        proc = subprocess.run(["crontab", "-"], input=text, text=True, capture_output=True)
+    except FileNotFoundError as exc:
+        raise RuntimeError("未找到 crontab 命令，请先安装 cron / cronie") from exc
+    except OSError as exc:
+        raise RuntimeError(f"无法执行 crontab: {exc}") from exc
+    if proc.returncode != 0:
+        stderr = (proc.stderr or "").strip()
+        raise RuntimeError(f"写入 crontab 失败: {stderr or proc.returncode}")
+
+
+def sync_crontab(cfg: dict) -> list[str]:
+    ensure_data_dir()
+    lines = build_cron_lines(cfg)
+    existing = read_crontab()
+    write_crontab(merge_crontab(existing, lines))
+    return lines
+
+
+def remove_crontab() -> None:
+    existing = read_crontab()
+    write_crontab(merge_crontab(existing, []))
+
+
+def get_current_block() -> list[str]:
+    text = read_crontab()
+    block: list[str] = []
+    in_block = False
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped == BLOCK_START:
+            in_block = True
+            continue
+        if stripped == BLOCK_END:
+            in_block = False
+            continue
+        if in_block:
+            block.append(line)
+    return block
+
+
+def is_synced(cfg: dict) -> bool:
+    try:
+        return get_current_block() == build_cron_lines(cfg)
+    except RuntimeError:
+        return False
+
+
+def system_tz_label() -> str:
+    env_tz = os.environ.get("TZ", "").strip()
+    if env_tz:
+        return env_tz
+    try:
+        tzfile = Path("/etc/timezone")
+        if tzfile.is_file():
+            label = tzfile.read_text(encoding="utf-8", errors="ignore").strip()
+            if label:
+                return label
+    except OSError:
+        pass
+    try:
+        target = os.path.realpath("/etc/localtime")
+        marker = "zoneinfo/"
+        if marker in target:
+            label = target.split(marker, 1)[1].strip("/")
+            if label:
+                return label
+    except OSError:
+        pass
+    try:
+        return time.tzname[0] or "UTC"
+    except Exception:
+        return "UTC"

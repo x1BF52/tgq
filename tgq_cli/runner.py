@@ -1,0 +1,378 @@
+from __future__ import annotations
+
+import asyncio
+import copy
+import random
+from datetime import datetime
+
+from . import config as _config
+from . import notify as _notify
+from . import tg_client as _tg_client
+
+
+def append_log(line: str, max_bytes: int = 2 * 1024 * 1024) -> None:
+    _config.append_log(line, max_bytes)
+
+
+def find_task(cfg: dict, key: str):
+    return _config.find_task(cfg, key)
+
+
+def get_tz(tz_name: str):
+    return _config.get_tz(tz_name)
+
+
+def load_state() -> dict:
+    return _config.load_state()
+
+
+def save_state(state: dict) -> None:
+    _config.save_state(state)
+
+
+def today_str(tz_name: str, now=None) -> str:
+    return _config.today_str(tz_name, now)
+
+
+def create_client(cfg: dict):
+    return _tg_client.create_client(cfg)
+
+
+async def send_checkin(client, task: dict) -> dict:
+    return await _tg_client.send_checkin(client, task)
+
+
+async def send_saved_message(client, text: str) -> dict:
+    return await _tg_client.send_saved_message(client, text)
+
+
+def dispatch_notifications(cfg: dict, title: str, body: str, event: dict, **kwargs) -> list[dict]:
+    return _notify.dispatch_notifications(cfg, title, body, event, **kwargs)
+
+
+def _timestamp(tz_name: str) -> str:
+    return datetime.now(get_tz(tz_name)).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _run_at_iso(tz_name: str, now_dt: datetime | None) -> str:
+    tz = get_tz(tz_name)
+    if now_dt is not None:
+        if now_dt.tzinfo is None:
+            return now_dt.replace(tzinfo=tz).isoformat(timespec="seconds")
+        return now_dt.astimezone(tz).isoformat(timespec="seconds")
+    return datetime.now(tz).isoformat(timespec="seconds")
+
+
+def _already_ok_today(previous: dict, today: str) -> bool:
+    if previous.get("last_ok_date") == today:
+        return True
+    return previous.get("last_date") == today and previous.get("status") == "ok"
+
+
+def _build_notification(
+    task: dict,
+    status: str,
+    reply: str,
+    error: str,
+    run_at: str,
+) -> tuple[str, str, dict]:
+    task_id = str(task.get("id") or "")
+    name = str(task.get("name") or task_id)
+    succeeded = status == "ok"
+    title = f"TG 签到{'成功' if succeeded else '失败'}: {name}"
+    chat_label = str(task.get("chat_title") or task.get("chat_id") or "")
+    lines = [
+        f"任务: {name} ({task_id})",
+        f"目标: {chat_label}",
+        f"命令: {task.get('command', '')}",
+        f"状态: {'成功' if succeeded else '失败'}",
+    ]
+    if succeeded and reply:
+        lines.append(f"回复: {reply}")
+    if not succeeded and error:
+        lines.append(f"错误: {error}")
+    body = "\n".join(lines)
+    event = {
+        "type": "checkin",
+        "task_id": task_id,
+        "name": name,
+        "status": status,
+        "ok": succeeded,
+        "chat_id": task.get("chat_id"),
+        "chat_title": task.get("chat_title", ""),
+        "command": task.get("command", ""),
+        "reply": reply,
+        "error": error,
+        "timestamp": run_at,
+    }
+    return title, body, event
+
+
+async def run_task(
+    task: dict,
+    cfg: dict,
+    state: dict,
+    *,
+    client=None,
+    force: bool = False,
+    no_delay: bool = False,
+    sleep_fn=asyncio.sleep,
+    randint_fn=random.randint,
+    send_fn=None,
+    notify_fn=None,
+    now_fn=None,
+) -> dict:
+    tz_name = str(cfg.get("timezone") or "Asia/Shanghai")
+    now_dt = now_fn() if now_fn is not None else None
+    today = today_str(tz_name, now_dt)
+    task_id = str(task.get("id") or "")
+    task_name = str(task.get("name") or task_id)
+    if not isinstance(state, dict):
+        state = {"tasks": {}}
+    tasks_state = state.setdefault("tasks", {})
+    if not isinstance(tasks_state, dict):
+        tasks_state = {}
+        state["tasks"] = tasks_state
+    previous = tasks_state.get(task_id) if isinstance(tasks_state.get(task_id), dict) else {}
+
+    if not force and _already_ok_today(previous, today):
+        return {
+            "task_id": task_id,
+            "name": task_name,
+            "status": "skipped",
+            "reason": "already_checked_in_today",
+        }
+
+    if not force and not no_delay:
+        try:
+            lo = max(0, int(task.get("delay_min", 0) or 0))
+        except (TypeError, ValueError):
+            lo = 0
+        try:
+            hi = max(lo, int(task.get("delay_max", 0) or 0))
+        except (TypeError, ValueError):
+            hi = lo
+        delay = randint_fn(lo, hi)
+        if delay > 0:
+            append_log(f"[{_timestamp(tz_name)}] [{task_id}] 延迟 {delay} 秒后执行")
+            await sleep_fn(delay)
+
+    try:
+        retries = max(0, int(task.get("retries", 1)))
+    except (TypeError, ValueError):
+        retries = 1
+    try:
+        retry_delay = max(1, int(task.get("retry_delay", 120)))
+    except (TypeError, ValueError):
+        retry_delay = 120
+
+    sender = send_fn if send_fn is not None else send_checkin
+    status = "failed"
+    reply = ""
+    error = ""
+    result: dict = {}
+
+    for attempt in range(retries + 1):
+        try:
+            raw_result = await sender(client, task)
+            if isinstance(raw_result, dict):
+                result = raw_result
+                if raw_result.get("ok") is False:
+                    raise RuntimeError(str(raw_result.get("error") or "send failed"))
+                reply = str(raw_result.get("reply") or "")
+            else:
+                result = {}
+                reply = ""
+            status = "ok"
+            error = ""
+            break
+        except Exception as exc:
+            error_text = str(exc) or exc.__class__.__name__
+            seconds = getattr(exc, "seconds", None)
+            if seconds is not None:
+                try:
+                    wait_seconds = float(seconds)
+                except (TypeError, ValueError):
+                    wait_seconds = None
+                if wait_seconds is not None and wait_seconds <= 60:
+                    if attempt < retries:
+                        append_log(
+                            f"[{_timestamp(tz_name)}] [{task_id}] FloodWait {wait_seconds:g}s，等待后重试"
+                        )
+                        await sleep_fn(wait_seconds + 1)
+                        continue
+                    status = "failed"
+                    error = error_text
+                    break
+                status = "failed"
+                error = error_text
+                break
+            if attempt < retries:
+                append_log(
+                    f"[{_timestamp(tz_name)}] [{task_id}] 执行失败，{retry_delay} 秒后重试: {error_text}"
+                )
+                await sleep_fn(retry_delay)
+                continue
+            status = "failed"
+            error = error_text
+            break
+
+    run_at = _run_at_iso(tz_name, now_dt)
+    prev_ok_date = previous.get("last_ok_date", "")
+    if not prev_ok_date and previous.get("status") == "ok":
+        prev_ok_date = previous.get("last_date", "")
+    entry = {
+        "last_date": previous.get("last_date", ""),
+        "last_ok_date": today if status == "ok" else prev_ok_date,
+        "last_run_at": run_at,
+        "status": status,
+        "reply": reply,
+        "error": error,
+    }
+    if status == "ok":
+        entry["last_date"] = today
+    tasks_state[task_id] = entry
+    save_state(state)
+
+    if status == "ok":
+        log_line = f"[{_timestamp(tz_name)}] [{task_id}] 成功 {task_name}"
+        if reply:
+            log_line += f" | 回复: {reply[:200]}"
+    else:
+        log_line = f"[{_timestamp(tz_name)}] [{task_id}] 失败 {task_name} | {error[:300]}"
+    append_log(log_line)
+
+    notifications: list[dict] = []
+    notify_on = str(task.get("notify_on") or "all").strip().lower()
+    should_notify = notify_on == "all" or (notify_on == "fail" and status == "failed")
+    if should_notify:
+        try:
+            title, body, event = _build_notification(task, status, reply, error, run_at)
+            notify_cfg = cfg.get("notify") if isinstance(cfg.get("notify"), dict) else {}
+            tg_section = notify_cfg.get("tg_saved") if isinstance(notify_cfg.get("tg_saved"), dict) else {}
+            tg_enabled = bool(tg_section.get("enabled"))
+            if tg_enabled and client is not None:
+                try:
+                    tg_result = await send_saved_message(client, f"{title}\n\n{body}")
+                    notifications.append(_normalize_channel_result("tg_saved", tg_result))
+                except Exception as exc:
+                    notifications.append(
+                        {"channel": "tg_saved", "ok": False, "error": str(exc)[:200]}
+                    )
+            fn = notify_fn if notify_fn is not None else dispatch_notifications
+            try:
+                if fn is dispatch_notifications:
+                    cfg_for_notify = copy.deepcopy(cfg)
+                    notify_part = cfg_for_notify.setdefault("notify", {})
+                    if isinstance(notify_part, dict):
+                        tg_part = notify_part.setdefault("tg_saved", {})
+                        if isinstance(tg_part, dict):
+                            tg_part["enabled"] = False
+                else:
+                    cfg_for_notify = cfg
+                dispatched = await asyncio.to_thread(fn, cfg_for_notify, title, body, event)
+                if isinstance(dispatched, list):
+                    notifications.extend(dispatched)
+                elif isinstance(dispatched, dict):
+                    notifications.append(dispatched)
+            except Exception as exc:
+                append_log(f"[{_timestamp(tz_name)}] [{task_id}] 通知发送异常: {exc}")
+        except Exception as exc:
+            append_log(f"[{_timestamp(tz_name)}] [{task_id}] 通知组装异常: {exc}")
+
+    return {
+        "task_id": task_id,
+        "name": task_name,
+        "status": status,
+        "reply": reply,
+        "error": error,
+        "notifications": notifications,
+    }
+
+
+def _normalize_channel_result(channel: str, result: object) -> dict:
+    if isinstance(result, dict):
+        ok_flag = bool(result.get("ok"))
+        return {
+            "channel": channel,
+            "ok": ok_flag,
+            "error": "" if ok_flag else str(result.get("error") or "failed")[:200],
+        }
+    ok_flag = bool(result) if result is not None else True
+    return {"channel": channel, "ok": ok_flag, "error": "" if ok_flag else "failed"}
+
+
+async def run_tasks(
+    cfg: dict,
+    task_ids: list[str] | None = None,
+    *,
+    run_all: bool = False,
+    force: bool = False,
+    no_delay: bool = False,
+) -> list[dict]:
+    all_tasks = cfg.get("tasks") if isinstance(cfg, dict) else []
+    if not isinstance(all_tasks, list):
+        all_tasks = []
+
+    selected: list[dict] = []
+    if run_all or not task_ids:
+        selected = [task for task in all_tasks if isinstance(task, dict) and task.get("enabled", True)]
+    else:
+        seen: set[str] = set()
+        for key in task_ids:
+            task = find_task(cfg, str(key))
+            if not task:
+                continue
+            task_id = str(task.get("id") or "")
+            if task_id in seen:
+                continue
+            seen.add(task_id)
+            selected.append(task)
+
+    if not selected:
+        return []
+
+    state = load_state()
+    tasks_state = state.get("tasks") if isinstance(state.get("tasks"), dict) else {}
+    tz_name = str(cfg.get("timezone") or "Asia/Shanghai")
+    today = today_str(tz_name)
+
+    ordered: list[dict | None] = [None] * len(selected)
+    pending: list[tuple[int, dict]] = []
+    for index, task in enumerate(selected):
+        task_id = str(task.get("id") or "")
+        previous = tasks_state.get(task_id) if isinstance(tasks_state.get(task_id), dict) else {}
+        if not force and _already_ok_today(previous, today):
+            ordered[index] = {
+                "task_id": task_id,
+                "name": str(task.get("name") or task_id),
+                "status": "skipped",
+                "reason": "already_checked_in_today",
+            }
+        else:
+            pending.append((index, task))
+
+    if not pending:
+        return [item for item in ordered if item is not None]
+
+    client = create_client(cfg)
+    await client.connect()
+    try:
+        is_auth = getattr(client, "is_user_authorized", None)
+        if callable(is_auth) and not await is_auth():
+            raise RuntimeError("Telegram 未登录，请先执行 tgq login")
+        for index, task in pending:
+            ordered[index] = await run_task(
+                task,
+                cfg,
+                state,
+                client=client,
+                force=force,
+                no_delay=no_delay,
+            )
+    finally:
+        try:
+            await client.disconnect()
+        except Exception:
+            pass
+    return [item for item in ordered if item is not None]

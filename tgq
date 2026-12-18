@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Resolve the real directory of this launcher, following symlinks (portable for Linux/macOS/Alpine).
+SOURCE="${BASH_SOURCE[0]}"
+while [ -L "$SOURCE" ]; do
+  DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
+  TARGET="$(readlink "$SOURCE")"
+  case "$TARGET" in
+    /*) SOURCE="$TARGET" ;;
+    *) SOURCE="$DIR/$TARGET" ;;
+  esac
+done
+SCRIPT_DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
+
+if [ -z "${TGQ_HOME:-}" ]; then
+  if [ -d "$SCRIPT_DIR/data" ] || [ "$SCRIPT_DIR" = "/opt/tgq" ]; then
+    TGQ_HOME="$SCRIPT_DIR/data"
+  else
+    TGQ_HOME="${XDG_CONFIG_HOME:-$HOME/.config}/tgq"
+  fi
+fi
+export TGQ_HOME
+
+if [ -x "$SCRIPT_DIR/venv/bin/python" ]; then
+  PYTHON="$SCRIPT_DIR/venv/bin/python"
+elif [ -x "$SCRIPT_DIR/.venv/bin/python" ]; then
+  PYTHON="$SCRIPT_DIR/.venv/bin/python"
+else
+  PYTHON="$(command -v python3 || command -v python || true)"
+  if [ -z "$PYTHON" ]; then
+    echo "未找到 python3，请先安装 Python 3.10+。" >&2
+    exit 1
+  fi
+fi
+
+export PYTHONPATH="$SCRIPT_DIR${PYTHONPATH:+:$PYTHONPATH}"
+exec "$PYTHON" -m tgq_cli "$@"
