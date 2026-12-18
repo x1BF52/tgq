@@ -494,6 +494,9 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(runner.classify_reply("签到成功！+$0.01"), "success")
         self.assertEqual(runner.classify_reply("签到失败：未绑定账号"), "failure")
         self.assertEqual(runner.classify_reply("签到失败：今天已签到过了"), "duplicate")
+        self.assertEqual(runner.classify_reply("本次未获得积分"), "failure")
+        self.assertEqual(runner.classify_reply("Error: not signed in"), "failure")
+        self.assertEqual(runner.classify_reply("You are not checked in yet"), "failure")
         self.assertEqual(runner.classify_reply("嗯嗯"), "unknown")
 
         # failure reply must mark failed and NOT update last_ok_date
@@ -582,6 +585,25 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
             send_fn=lambda c, t: self._async({"ok": True, "reply": "签到成功 余额：$1.0"}),
             notify_fn=notify_fn, now_fn=lambda: day2,
         )
+        self.assertEqual(len(sent), 2)
+
+        # changing threshold resets alert baseline in first mode
+        sent.clear()
+        th_state = {"tasks": {}}
+        th_task = self.make_task(retries=0, notify_on="fail", balance_threshold=1.0, balance_alert_mode="first")
+        await runner.run_task(
+            th_task, self.make_cfg(), th_state, client=object(), no_delay=True,
+            send_fn=lambda c, t: self._async({"ok": True, "reply": "签到成功 余额：$0.5"}),
+            notify_fn=notify_fn, now_fn=lambda: self.now,
+        )
+        self.assertEqual(len(sent), 1)
+        th_task2 = self.make_task(retries=0, notify_on="fail", balance_threshold=2.0, balance_alert_mode="first")
+        r_th = await runner.run_task(
+            th_task2, self.make_cfg(), th_state, client=object(), force=True, no_delay=True,
+            send_fn=lambda c, t: self._async({"ok": True, "reply": "签到成功 余额：$1.5"}),
+            notify_fn=notify_fn, now_fn=lambda: self.now,
+        )
+        self.assertTrue(r_th["balance_alert"])
         self.assertEqual(len(sent), 2)
 
 

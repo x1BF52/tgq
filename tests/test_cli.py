@@ -82,12 +82,15 @@ class CliAndUiTests(unittest.TestCase):
                 self.assertEqual(rc, 0)
                 self.assertEqual(json.loads(buf.getvalue()), [])
 
-                # doctor --json detects corrupt config.json
+                # doctor --json detects corrupt config.json WITHOUT creating .bak or stderr noise
                 (Path(tmp) / "config.json").write_text("{corrupt", encoding="utf-8")
                 buf = io.StringIO()
-                with redirect_stdout(buf), redirect_stderr(io.StringIO()):
+                doc_err = io.StringIO()
+                with redirect_stdout(buf), redirect_stderr(doc_err):
                     rc = cli.cmd_doctor(parser.parse_args(["doctor", "--json"]))
                 self.assertEqual(rc, 1)
+                self.assertFalse((Path(tmp) / "config.json.bak").exists())
+                self.assertEqual(doc_err.getvalue(), "")
                 doc = json.loads(buf.getvalue())
                 self.assertFalse(doc["ok"])
                 cfg_check = next(c for c in doc["checks"] if c["name"] == "config")
@@ -110,6 +113,25 @@ class CliAndUiTests(unittest.TestCase):
                     buf = io.StringIO()
                     with redirect_stdout(buf):
                         self.assertEqual(cli.cmd_run(parser.parse_args(["run", "--json"])), 1)
+
+                # run missing --json returns valid JSON error
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    self.assertEqual(cli.cmd_run(parser.parse_args(["run", "missing", "--json"])), 1)
+                self.assertFalse(json.loads(buf.getvalue())["ok"])
+
+                # config --json --timezone outputs clean JSON
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    self.assertEqual(cli.cmd_config(parser.parse_args(["config", "--json", "--timezone", "UTC"])), 0)
+                self.assertEqual(json.loads(buf.getvalue())["timezone"], "UTC")
+
+                # add rejects invalid regex
+                with redirect_stderr(io.StringIO()):
+                    self.assertEqual(
+                        cli.cmd_add(parser.parse_args(["add", "--chat", "-1", "--name", "bad", "--success-regex", "["])),
+                        1,
+                    )
 
         # non-TTY main([]) returns 2 and prints help to stderr
         err = io.StringIO()

@@ -96,11 +96,11 @@ DEFAULT_DUPLICATE_RE = re.compile(
     re.IGNORECASE,
 )
 DEFAULT_FAILURE_RE = re.compile(
-    r"(?:签到失败|未绑定|验证失败|账号异常|黑名单|无权限|封禁|check-?in\s+failed|error\s*:|invalid)",
+    r"(?:签到失败|未绑定|未获得|没获得|验证失败|账号异常|黑名单|无权限|封禁|check-?in\s+failed|not\s+(?:signed|checked)\s*in|error\s*:|invalid)",
     re.IGNORECASE,
 )
 DEFAULT_SUCCESS_RE = re.compile(
-    r"(?:签到成功|打卡成功|领取成功|获得|check-?in\s+success|signed\s*in)",
+    r"(?:签到成功|打卡成功|领取成功|(?<![未没不])获得|check-?in\s+success|(?<!not\s)signed\s*in)",
     re.IGNORECASE,
 )
 
@@ -468,6 +468,14 @@ async def _run_task_locked(
             alert_mode = "first"
         prev_alert_level = str(previous.get("last_alert_level") or "")
         prev_alert_date = str(previous.get("last_alert_date") or "")
+        prev_alert_threshold = _parse_threshold(previous.get("last_alert_threshold"))
+        if (
+            balance_threshold is not None
+            and prev_alert_threshold is not None
+            and prev_alert_threshold != balance_threshold
+        ):
+            prev_alert_level = ""
+            prev_alert_date = ""
         low_balance = False
         balance_alert = False
         balance_recovered = False
@@ -515,6 +523,10 @@ async def _run_task_locked(
             entry["last_alert_level"] = new_alert_level
         if new_alert_date:
             entry["last_alert_date"] = new_alert_date
+        if status == "ok" and balance is not None and balance_threshold is not None:
+            entry["last_alert_threshold"] = balance_threshold
+        elif prev_alert_threshold is not None:
+            entry["last_alert_threshold"] = prev_alert_threshold
         if status == "ok":
             entry["last_date"] = today
         tasks_state[task_id] = entry
@@ -681,28 +693,13 @@ async def run_tasks(
     if not pending:
         return [item for item in ordered if item is not None]
 
-    if force or no_delay:
-        async with _tg_client.open_client(cfg) as client:
-            is_auth = getattr(client, "is_user_authorized", None)
-            if callable(is_auth) and not await is_auth():
-                raise RuntimeError("Telegram 未登录，请先执行 tgq login")
-            for index, task in pending:
-                ordered[index] = await run_task(
-                    task,
-                    cfg,
-                    state,
-                    client=client,
-                    force=force,
-                    no_delay=no_delay,
-                )
-    else:
-        for index, task in pending:
-            ordered[index] = await run_task(
-                task,
-                cfg,
-                state,
-                client=None,
-                force=force,
-                no_delay=no_delay,
-            )
+    for index, task in pending:
+        ordered[index] = await run_task(
+            task,
+            cfg,
+            state,
+            client=None,
+            force=force,
+            no_delay=no_delay,
+        )
     return [item for item in ordered if item is not None]

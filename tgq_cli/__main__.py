@@ -180,6 +180,24 @@ def cmd_add(args) -> int:
     if notify_on not in ("all", "fail", "none"):
         ui.err("notify_on 只能是 all / fail / none")
         return 1
+    from . import runner as _runner_mod
+
+    for flag, raw_pat in (
+        ("--balance-regex", args.balance_regex),
+        ("--success-regex", args.success_regex),
+        ("--duplicate-regex", args.duplicate_regex),
+        ("--failure-regex", args.failure_regex),
+    ):
+        pat = str(raw_pat or "").strip()
+        if pat:
+            if len(pat) > _runner_mod.MAX_BALANCE_REGEX_LEN:
+                ui.err(f"{flag} 过长（最多 {_runner_mod.MAX_BALANCE_REGEX_LEN} 字符）")
+                return 1
+            try:
+                re.compile(pat)
+            except re.error as exc:
+                ui.err(f"{flag} 正则无效: {exc}")
+                return 1
     task = make_task(
         task_id=task_id,
         name=name,
@@ -257,6 +275,7 @@ def cmd_enable(args, enabled: bool) -> int:
 
 def cmd_run(args) -> int:
     cfg = load_config()
+    as_json = bool(getattr(args, "json", False))
     targets = list(args.targets or [])
     run_all = False
     task_ids = None
@@ -265,13 +284,15 @@ def cmd_run(args) -> int:
     else:
         for key in targets:
             if not find_task(cfg, str(key)):
-                ui.err(f"未找到任务: {key}")
+                if as_json:
+                    print(json.dumps({"ok": False, "error": f"未找到任务: {key}", "results": []}, ensure_ascii=False))
+                else:
+                    ui.err(f"未找到任务: {key}")
                 return 1
         task_ids = targets
     from . import runner
     from .menu import print_run_results
 
-    as_json = bool(getattr(args, "json", False))
     try:
         results = asyncio.run(
             runner.run_tasks(
@@ -454,6 +475,7 @@ def cmd_log(args) -> int:
 
 def cmd_config(args) -> int:
     cfg = load_config()
+    as_json = bool(getattr(args, "json", False))
     if args.timezone:
         from zoneinfo import ZoneInfo
 
@@ -466,11 +488,15 @@ def cmd_config(args) -> int:
             if new_tz in ("UTC", "Asia/Shanghai"):
                 tz_ok = True
         if not tz_ok:
-            ui.err(f"无效时区（或系统缺少 tzdata）: {new_tz}")
+            if as_json:
+                print(json.dumps({"ok": False, "error": f"无效时区（或系统缺少 tzdata）: {new_tz}"}, ensure_ascii=False))
+            else:
+                ui.err(f"无效时区（或系统缺少 tzdata）: {new_tz}")
             return 1
         cfg["timezone"] = new_tz
         save_config(cfg)
-        ui.ok(f"时区已设置为 {cfg['timezone']}")
+        if not as_json:
+            ui.ok(f"时区已设置为 {cfg['timezone']}")
     print(json.dumps(redact_config(cfg), indent=2, ensure_ascii=False))
     return 0
 

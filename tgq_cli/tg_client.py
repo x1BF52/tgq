@@ -5,7 +5,7 @@ import os
 import re
 from contextlib import asynccontextmanager
 
-from .config import ensure_data_dir, file_lock, get_data_dir, harden_session_file, session_path
+from .config import async_file_lock, ensure_data_dir, get_data_dir, harden_session_file, session_path
 
 _CMD_BOT_RE = re.compile(r"^/[A-Za-z0-9_]+@([A-Za-z0-9_]{3,})\b")
 _SESSION_FILENAMES = ("tgq.session", "tgq.session-journal", "tgq.session-wal", "tgq.session-shm")
@@ -26,7 +26,7 @@ def build_proxy_arg(proxy_cfg: dict) -> tuple | None:
         return None
     host = str(proxy_cfg.get("host") or "").strip()
     if not host:
-        return None
+        raise ValueError("代理已启用但未配置 host")
     try:
         from python_socks import ProxyType
     except ImportError as exc:
@@ -43,13 +43,16 @@ def build_proxy_arg(proxy_cfg: dict) -> tuple | None:
     raw_port = proxy_cfg.get("port")
     if raw_port in (None, ""):
         port = 1080
+    elif isinstance(raw_port, (bool, float)):
+        raise ValueError(f"代理端口无效: {raw_port}（需为 1~65535 的整数）")
+    elif isinstance(raw_port, int):
+        port = raw_port
+    elif isinstance(raw_port, str) and re.fullmatch(r"\s*\d+\s*", raw_port):
+        port = int(raw_port.strip())
     else:
-        try:
-            port = int(raw_port)
-        except (TypeError, ValueError) as exc:
-            raise ValueError(f"代理端口无效: {raw_port}（需为 1~65535）") from exc
+        raise ValueError(f"代理端口无效: {raw_port}（需为 1~65535 的整数）")
     if not (1 <= port <= 65535):
-        raise ValueError(f"代理端口无效: {port}（需为 1~65535）")
+        raise ValueError(f"代理端口无效: {port}（需为 1~65535 的整数）")
     username = str(proxy_cfg.get("username") or "").strip() or None
     password = str(proxy_cfg.get("password") or "") or None
     return (proxy_type, host, port, True, username, password)
@@ -85,21 +88,27 @@ def create_client(cfg: dict):
 
 
 @asynccontextmanager
+async def _open_client_unlocked(cfg: dict):
+    client = create_client(cfg)
+    try:
+        await client.connect()
+    finally:
+        harden_session_file()
+    try:
+        yield client
+    finally:
+        try:
+            await client.disconnect()
+        except Exception:
+            pass
+        harden_session_file()
+
+
+@asynccontextmanager
 async def open_client(cfg: dict):
-    with file_lock("session.lock"):
-        client = create_client(cfg)
-        try:
-            await client.connect()
-        finally:
-            harden_session_file()
-        try:
+    async with async_file_lock("session.lock"):
+        async with _open_client_unlocked(cfg) as client:
             yield client
-        finally:
-            try:
-                await client.disconnect()
-            except Exception:
-                pass
-            harden_session_file()
 
 
 def _format_user(me: object) -> str:
@@ -159,12 +168,13 @@ def _remove_session_files() -> None:
 
 
 async def logout(cfg: dict) -> None:
-    try:
-        async with open_client(cfg) as client:
-            if await client.is_user_authorized():
-                await client.log_out()
-    finally:
-        _remove_session_files()
+    async with async_file_lock("session.lock"):
+        try:
+            async with _open_client_unlocked(cfg) as client:
+                if await client.is_user_authorized():
+                    await client.log_out()
+        finally:
+            _remove_session_files()
 
 
 async def list_groups(cfg: dict, limit: int = 50) -> list[dict]:

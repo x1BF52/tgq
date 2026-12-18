@@ -335,10 +335,12 @@ do_uninstall() {
 
   if [[ -L "$BIN_DIR/tgq" ]]; then
     local link_target=""
+    local raw_target=""
     local expect_target=""
     link_target="$(readlink -f "$BIN_DIR/tgq" 2>/dev/null || true)"
+    raw_target="$(readlink "$BIN_DIR/tgq" 2>/dev/null || true)"
     expect_target="$(readlink -f "$INSTALL_DIR/tgq" 2>/dev/null || printf '%s' "$INSTALL_DIR/tgq")"
-    if [[ -z "$link_target" || "$link_target" == "$expect_target" ]]; then
+    if [[ ( -n "$link_target" && "$link_target" == "$expect_target" ) || ( -n "$raw_target" && "$raw_target" == "$INSTALL_DIR/tgq" ) ]]; then
       rm -f "$BIN_DIR/tgq" || true
     fi
   fi
@@ -367,6 +369,16 @@ fi
 
 ensure_deps
 
+PYTHON_BIN="$(command -v python3 || true)"
+if [[ -z "$PYTHON_BIN" ]]; then
+  err "未找到 python3，请先安装 Python 3.10+"
+  exit 1
+fi
+if ! "$PYTHON_BIN" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)'; then
+  err "需要 Python 3.10+，当前版本: $("$PYTHON_BIN" --version 2>&1)"
+  exit 1
+fi
+
 if [[ "$MODE" == "update" ]]; then
   info "开始更新 tgq..."
 fi
@@ -382,17 +394,13 @@ fi
 mkdir -p "$INSTALL_DIR" "$INSTALL_DIR/data" "$INSTALL_DIR/data/logs"
 chmod 700 "$INSTALL_DIR/data" "$INSTALL_DIR/data/logs" 2>/dev/null || true
 
-PYTHON_BIN="$(command -v python3 || true)"
-if [[ -z "$PYTHON_BIN" ]]; then
-  err "未找到 python3，请先安装 Python 3.10+"
-  exit 1
-fi
-if ! "$PYTHON_BIN" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)'; then
-  err "需要 Python 3.10+，当前版本: $("$PYTHON_BIN" --version 2>&1)"
-  exit 1
-fi
-
 VENV_DIR="$INSTALL_DIR/venv"
+if [[ -x "$VENV_DIR/bin/python" ]]; then
+  if ! "$VENV_DIR/bin/python" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)'; then
+    warn "检测到旧版本虚拟环境 ($("$VENV_DIR/bin/python" --version 2>&1))，低于 Python 3.10，将重建..."
+    rm -rf "$VENV_DIR"
+  fi
+fi
 if [[ ! -x "$VENV_DIR/bin/python" ]]; then
   info "创建虚拟环境..."
   if ! "$PYTHON_BIN" -m venv "$VENV_DIR"; then

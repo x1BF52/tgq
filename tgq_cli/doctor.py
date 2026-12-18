@@ -4,6 +4,7 @@ import asyncio
 import importlib.util
 import json
 import sys
+from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
 from . import __version__, notify, scheduler, tg_client
@@ -64,7 +65,7 @@ def run_doctor(*, online: bool = False) -> dict:
     checks.append(_check_json_file(data_dir / "config.json", "config"))
     checks.append(_check_json_file(data_dir / "state.json", "state"))
 
-    cfg = load_config()
+    cfg = load_config(backup_on_error=False)
 
     # 6. Telegram & session
     tg = cfg.get("telegram") if isinstance(cfg.get("telegram"), dict) else {}
@@ -112,7 +113,24 @@ def run_doctor(*, online: bool = False) -> dict:
     if not tz_valid:
         checks.append({"name": "timezone", "status": "fail", "detail": f"无效配置时区: {cfg_tz}"})
     elif cfg_tz != sys_tz:
-        checks.append({"name": "timezone", "status": "warn", "detail": f"配置时区 {cfg_tz} 与系统时区 {sys_tz} 不同（cron 按系统时区触发）"})
+        same_offset = False
+        offset_label = ""
+        try:
+            now_utc = datetime.now(timezone.utc)
+            off_cfg = now_utc.astimezone(ZoneInfo(cfg_tz)).utcoffset()
+            off_sys = now_utc.astimezone(ZoneInfo(sys_tz)).utcoffset()
+            if off_cfg is not None and off_cfg == off_sys:
+                same_offset = True
+                total_min = int(off_cfg.total_seconds() // 60)
+                sign = "+" if total_min >= 0 else "-"
+                hh, mm = divmod(abs(total_min), 60)
+                offset_label = f"UTC{sign}{hh:02d}:{mm:02d}"
+        except Exception:
+            pass
+        if same_offset:
+            checks.append({"name": "timezone", "status": "ok", "detail": f"{cfg_tz}（与系统 {sys_tz} 同为 {offset_label}）"})
+        else:
+            checks.append({"name": "timezone", "status": "warn", "detail": f"配置时区 {cfg_tz} 与系统时区 {sys_tz} 不同（cron 按系统时区触发）"})
     else:
         checks.append({"name": "timezone", "status": "ok", "detail": f"{cfg_tz}（与系统一致）"})
 

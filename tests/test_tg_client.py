@@ -101,6 +101,12 @@ class TgClientTests(unittest.IsolatedAsyncioTestCase):
                 tg_client.build_proxy_arg({"enabled": True, "scheme": "socks5", "host": "127.0.0.1", "port": 70000})
             with self.assertRaises(ValueError):
                 tg_client.build_proxy_arg({"enabled": True, "scheme": "socks5", "host": "127.0.0.1", "port": "bad"})
+            with self.assertRaises(ValueError):
+                tg_client.build_proxy_arg({"enabled": True, "scheme": "socks5", "host": "", "port": 1080})
+            with self.assertRaises(ValueError):
+                tg_client.build_proxy_arg({"enabled": True, "scheme": "socks5", "host": "127.0.0.1", "port": True})
+            with self.assertRaises(ValueError):
+                tg_client.build_proxy_arg({"enabled": True, "scheme": "socks5", "host": "127.0.0.1", "port": 1.9})
             ok = tg_client.build_proxy_arg({"enabled": True, "scheme": "socks4", "host": "127.0.0.1", "port": 1080})
             self.assertEqual(ok[0], "s4")
 

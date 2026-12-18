@@ -8,7 +8,7 @@ import secrets
 import shutil
 import sys
 import tempfile
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timedelta, timezone, tzinfo
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -48,6 +48,34 @@ def file_lock(name: str, *, blocking: bool = True):
     finally:
         if acquired:
             fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+@asynccontextmanager
+async def async_file_lock(name: str):
+    if fcntl is None:
+        yield True
+        return
+    import asyncio
+
+    data_dir = ensure_data_dir()
+    lock_path = data_dir / name
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    acquired = False
+    try:
+        try:
+            os.chmod(lock_path, 0o600)
+        except OSError:
+            pass
+        await asyncio.to_thread(fcntl.flock, fd, fcntl.LOCK_EX)
+        acquired = True
+        yield True
+    finally:
+        if acquired:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
         os.close(fd)
 
 
@@ -188,7 +216,7 @@ def _deep_merge(base: dict, override: dict) -> dict:
     return result
 
 
-def load_config() -> dict:
+def load_config(*, backup_on_error: bool = True) -> dict:
     cfg = default_config()
     path = _config_path()
     try:
@@ -197,10 +225,12 @@ def load_config() -> dict:
     except OSError:
         return cfg
     except ValueError:
-        _backup_corrupt_file(path)
+        if backup_on_error:
+            _backup_corrupt_file(path)
         return cfg
     if not isinstance(loaded, dict):
-        _backup_corrupt_file(path)
+        if backup_on_error:
+            _backup_corrupt_file(path)
         return cfg
     return _deep_merge(cfg, loaded)
 
