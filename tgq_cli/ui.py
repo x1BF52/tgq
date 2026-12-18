@@ -67,7 +67,7 @@ def warn(message: object) -> None:
 
 
 def err(message: object) -> None:
-    print(red(f"[错误] {message}"))
+    print(red(f"[错误] {message}"), file=sys.stderr)
 
 
 def hr() -> None:

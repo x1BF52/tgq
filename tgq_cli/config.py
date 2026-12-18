@@ -23,24 +23,31 @@ _TASK_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,32}")
 
 
 @contextmanager
-def file_lock(name: str):
+def file_lock(name: str, *, blocking: bool = True):
     if fcntl is None:
-        yield
+        yield True
         return
     data_dir = ensure_data_dir()
     lock_path = data_dir / name
     fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    acquired = False
     try:
         try:
             os.chmod(lock_path, 0o600)
         except OSError:
             pass
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        flags = fcntl.LOCK_EX if blocking else (fcntl.LOCK_EX | fcntl.LOCK_NB)
         try:
-            yield
-        finally:
-            fcntl.flock(fd, fcntl.LOCK_UN)
+            fcntl.flock(fd, flags)
+            acquired = True
+        except BlockingIOError:
+            if blocking:
+                raise
+            acquired = False
+        yield acquired
     finally:
+        if acquired:
+            fcntl.flock(fd, fcntl.LOCK_UN)
         os.close(fd)
 
 
@@ -53,6 +60,17 @@ def get_data_dir() -> Path:
 
 def get_install_dir() -> Path:
     return Path(__file__).resolve().parent.parent
+
+
+def find_bin_dir(install_dir: Path | None = None) -> Path | None:
+    target = ((install_dir or get_install_dir()) / "tgq").resolve()
+    for candidate in (Path("/usr/local/bin/tgq"), Path.home() / ".local" / "bin" / "tgq"):
+        try:
+            if candidate.is_symlink() and candidate.resolve() == target:
+                return candidate.parent
+        except OSError:
+            continue
+    return None
 
 
 def ensure_data_dir() -> Path:
@@ -196,7 +214,7 @@ def _backup_corrupt_file(path: Path) -> None:
                 os.chmod(bak, 0o600)
             except OSError:
                 pass
-            print(f"[警告] {path} 解析失败，已备份至 {bak} 并回退默认配置", file=sys.stderr)
+            print(f"[警告] {path} 解析失败，已备份至 {bak} 并回退默认值", file=sys.stderr)
     except OSError:
         pass
 
@@ -207,12 +225,18 @@ def save_config(cfg: dict) -> None:
 
 
 def load_state() -> dict:
+    path = _state_path()
     try:
-        with _state_path().open("r", encoding="utf-8") as fh:
+        with path.open("r", encoding="utf-8") as fh:
             data = json.load(fh)
-    except (OSError, ValueError, json.JSONDecodeError):
+    except OSError:
+        return {"tasks": {}}
+    except ValueError:
+        _backup_corrupt_file(path)
         return {"tasks": {}}
     if not isinstance(data, dict):
+        _backup_corrupt_file(path)
+        return {"tasks": {}}
         return {"tasks": {}}
     if not isinstance(data.get("tasks"), dict):
         data["tasks"] = {}
@@ -407,11 +431,10 @@ def session_path() -> Path:
 
 def harden_session_file() -> None:
     data_dir = get_data_dir()
-    try:
-        for path in data_dir.glob("tgq.session*"):
-            try:
+    for name in ("tgq.session", "tgq.session-journal", "tgq.session-wal", "tgq.session-shm"):
+        path = data_dir / name
+        try:
+            if path.is_file():
                 os.chmod(path, 0o600)
-            except OSError:
-                pass
-    except OSError:
-        pass
+        except OSError:
+            pass

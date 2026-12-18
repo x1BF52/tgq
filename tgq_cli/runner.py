@@ -5,6 +5,7 @@ import copy
 import math
 import random
 import re
+from contextlib import AsyncExitStack, nullcontext
 from datetime import datetime
 
 from . import config as _config
@@ -121,8 +122,8 @@ def extract_balance(reply: str, pattern: str = "") -> float | None:
     if raw is None:
         return None
     cleaned = str(raw).strip().replace(",", "")
-    if custom and not re.fullmatch(r"-?\d+(?:\.\d+)?", cleaned):
-        num_match = re.search(r"-?\d+(?:,\d{3})*(?:\.\d+)?", cleaned)
+    if custom and not re.fullmatch(r"-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?", cleaned):
+        num_match = re.search(r"-?\d+(?:,\d{3})*(?:\.\d+)?(?:[eE][+-]?\d+)?", cleaned)
         if not num_match:
             return None
         cleaned = num_match.group(0).replace(",", "")
@@ -216,6 +217,47 @@ async def run_task(
     notify_fn=None,
     now_fn=None,
 ) -> dict:
+    task_id = str(task.get("id") or "")
+    task_name = str(task.get("name") or task_id)
+    use_disk_lock = save_state is _DEFAULT_SAVE_STATE and bool(task_id) and _config.validate_task_id(task_id)
+    lock_cm = _config.file_lock(f"run-{task_id}.lock", blocking=False) if use_disk_lock else nullcontext(True)
+    with lock_cm as acquired:
+        if not acquired:
+            return {
+                "task_id": task_id,
+                "name": task_name,
+                "status": "skipped",
+                "reason": "already_running",
+            }
+        return await _run_task_locked(
+            task,
+            cfg,
+            state,
+            client=client,
+            force=force,
+            no_delay=no_delay,
+            sleep_fn=sleep_fn,
+            randint_fn=randint_fn,
+            send_fn=send_fn,
+            notify_fn=notify_fn,
+            now_fn=now_fn,
+        )
+
+
+async def _run_task_locked(
+    task: dict,
+    cfg: dict,
+    state: dict | None,
+    *,
+    client=None,
+    force: bool = False,
+    no_delay: bool = False,
+    sleep_fn=asyncio.sleep,
+    randint_fn=random.randint,
+    send_fn=None,
+    notify_fn=None,
+    now_fn=None,
+) -> dict:
     tz_name = str(cfg.get("timezone") or "Asia/Shanghai")
     now_dt = now_fn() if now_fn is not None else None
     today = today_str(tz_name, now_dt)
@@ -228,6 +270,10 @@ async def run_task(
         tasks_state = {}
         state["tasks"] = tasks_state
     previous = tasks_state.get(task_id) if isinstance(tasks_state.get(task_id), dict) else {}
+    if save_state is _DEFAULT_SAVE_STATE:
+        fresh = load_state().get("tasks", {})
+        if isinstance(fresh, dict) and isinstance(fresh.get(task_id), dict):
+            previous = fresh[task_id]
 
     if not force and _already_ok_today(previous, today):
         return {
@@ -280,142 +326,160 @@ async def run_task(
     error = ""
     result: dict = {}
 
-    for attempt in range(retries + 1):
-        try:
-            raw_result = await sender(client, task)
-            if isinstance(raw_result, dict):
-                result = raw_result
-                if raw_result.get("ok") is False:
-                    raise RuntimeError(str(raw_result.get("error") or "send failed"))
-                reply = str(raw_result.get("reply") or "")
-            else:
-                result = {}
-                reply = ""
-            status = "ok"
-            error = ""
-            break
-        except Exception as exc:
-            error_text = str(exc) or exc.__class__.__name__
-            seconds = getattr(exc, "seconds", None)
-            if seconds is not None:
-                try:
-                    wait_seconds = float(seconds)
-                except (TypeError, ValueError):
-                    wait_seconds = None
-                if wait_seconds is not None and wait_seconds <= 60:
-                    if attempt < retries:
-                        append_log(
-                            f"[{_timestamp(tz_name)}] [{task_id}] FloodWait {wait_seconds:g}s，等待后重试"
-                        )
-                        await sleep_fn(wait_seconds + 1)
-                        continue
+    # 仅在 sleep 结束后才按需获取 session.lock 并连接，避免延迟期间阻塞其他并发任务
+    client_stack = AsyncExitStack()
+    active_client = client
+    try:
+        if active_client is None and send_fn is None:
+            active_client = await client_stack.enter_async_context(_tg_client.open_client(cfg))
+            is_auth = getattr(active_client, "is_user_authorized", None)
+            if callable(is_auth) and not await is_auth():
+                raise RuntimeError("Telegram 未登录，请先执行 tgq login")
+
+        for attempt in range(retries + 1):
+            try:
+                raw_result = await sender(active_client, task)
+                if isinstance(raw_result, dict):
+                    result = raw_result
+                    if raw_result.get("ok") is False:
+                        raise RuntimeError(str(raw_result.get("error") or "send failed"))
+                    reply = str(raw_result.get("reply") or "")
+                else:
+                    result = {}
+                    reply = ""
+                status = "ok"
+                error = ""
+                break
+            except Exception as exc:
+                error_text = str(exc) or exc.__class__.__name__
+                seconds = getattr(exc, "seconds", None)
+                if seconds is not None:
+                    try:
+                        wait_seconds = float(seconds)
+                    except (TypeError, ValueError):
+                        wait_seconds = None
+                    if wait_seconds is not None and wait_seconds <= 60:
+                        if attempt < retries:
+                            append_log(
+                                f"[{_timestamp(tz_name)}] [{task_id}] FloodWait {wait_seconds:g}s，等待后重试"
+                            )
+                            await sleep_fn(wait_seconds + 1)
+                            continue
+                        status = "failed"
+                        error = error_text
+                        break
                     status = "failed"
                     error = error_text
                     break
+                if attempt < retries:
+                    append_log(
+                        f"[{_timestamp(tz_name)}] [{task_id}] 执行失败，{retry_delay} 秒后重试: {error_text}"
+                    )
+                    await sleep_fn(retry_delay)
+                    continue
                 status = "failed"
                 error = error_text
                 break
-            if attempt < retries:
-                append_log(
-                    f"[{_timestamp(tz_name)}] [{task_id}] 执行失败，{retry_delay} 秒后重试: {error_text}"
-                )
-                await sleep_fn(retry_delay)
-                continue
-            status = "failed"
-            error = error_text
-            break
 
-    balance = extract_balance(reply, str(task.get("balance_regex") or "")) if (status == "ok" and reply) else None
-    balance_threshold = _parse_threshold(task.get("balance_threshold"))
-    low_balance = (
-        status == "ok"
-        and balance is not None
-        and balance_threshold is not None
-        and balance < balance_threshold
-    )
+        balance = extract_balance(reply, str(task.get("balance_regex") or "")) if (status == "ok" and reply) else None
+        balance_threshold = _parse_threshold(task.get("balance_threshold"))
+        low_balance = (
+            status == "ok"
+            and balance is not None
+            and balance_threshold is not None
+            and balance < balance_threshold
+        )
 
-    run_at = _run_at_iso(tz_name, now_dt)
-    prev_ok_date = previous.get("last_ok_date", "")
-    if not prev_ok_date and previous.get("status") == "ok":
-        prev_ok_date = previous.get("last_date", "")
-    prev_balance = previous.get("last_balance")
-    entry = {
-        "last_date": previous.get("last_date", ""),
-        "last_ok_date": today if status == "ok" else prev_ok_date,
-        "last_run_at": run_at,
-        "status": status,
-        "reply": reply,
-        "error": error,
-    }
-    if balance is not None:
-        entry["last_balance"] = balance
-    elif prev_balance is not None:
-        entry["last_balance"] = prev_balance
-    if status == "ok":
-        entry["last_date"] = today
-    tasks_state[task_id] = entry
-    _persist_task_state(state, task_id, entry)
+        run_at = _run_at_iso(tz_name, now_dt)
+        prev_ok_date = previous.get("last_ok_date", "")
+        if not prev_ok_date and previous.get("status") == "ok":
+            prev_ok_date = previous.get("last_date", "")
+        prev_balance = previous.get("last_balance")
+        entry = {
+            "last_date": previous.get("last_date", ""),
+            "last_ok_date": today if status == "ok" else prev_ok_date,
+            "last_run_at": run_at,
+            "status": status,
+            "reply": reply,
+            "error": error,
+        }
+        if balance is not None:
+            entry["last_balance"] = balance
+        elif prev_balance is not None:
+            entry["last_balance"] = prev_balance
+        if status == "ok":
+            entry["last_date"] = today
+        tasks_state[task_id] = entry
+        _persist_task_state(state, task_id, entry)
 
-    if status == "ok":
-        log_line = f"[{_timestamp(tz_name)}] [{task_id}] 成功 {task_name}"
-        if low_balance and balance is not None and balance_threshold is not None:
-            log_line += f" [余额不足: {format_balance(balance)} < {format_balance(balance_threshold)}]"
-        if reply:
-            compact_reply = " ".join(reply.splitlines()).strip()
-            log_line += f" | 回复: {compact_reply[:200]}"
-    else:
-        compact_err = " ".join(error.splitlines()).strip()
-        log_line = f"[{_timestamp(tz_name)}] [{task_id}] 失败 {task_name} | {compact_err[:300]}"
-    append_log(log_line)
+        if status == "ok":
+            log_line = f"[{_timestamp(tz_name)}] [{task_id}] 成功 {task_name}"
+            if low_balance and balance is not None and balance_threshold is not None:
+                log_line += f" [余额不足: {format_balance(balance)} < {format_balance(balance_threshold)}]"
+            if reply:
+                compact_reply = " ".join(reply.splitlines()).strip()
+                log_line += f" | 回复: {compact_reply[:200]}"
+        else:
+            compact_err = " ".join(error.splitlines()).strip()
+            log_line = f"[{_timestamp(tz_name)}] [{task_id}] 失败 {task_name} | {compact_err[:300]}"
+        append_log(log_line)
 
-    notifications: list[dict] = []
-    notify_on = str(task.get("notify_on") or "all").strip().lower()
-    if notify_on not in ("all", "fail", "none"):
-        notify_on = "all"
-    should_notify = notify_on == "all" or (notify_on == "fail" and (status == "failed" or low_balance))
-    if should_notify:
-        try:
-            title, body, event = _build_notification(
-                task,
-                status,
-                reply,
-                error,
-                run_at,
-                balance=balance,
-                balance_threshold=balance_threshold,
-                low_balance=low_balance,
-            )
-            notify_cfg = cfg.get("notify") if isinstance(cfg.get("notify"), dict) else {}
-            tg_section = notify_cfg.get("tg_saved") if isinstance(notify_cfg.get("tg_saved"), dict) else {}
-            tg_enabled = bool(tg_section.get("enabled"))
-            if tg_enabled and client is not None:
-                try:
-                    tg_result = await send_saved_message(client, f"{title}\n\n{body}")
-                    notifications.append(_normalize_channel_result("tg_saved", tg_result))
-                except Exception as exc:
-                    notifications.append(
-                        {"channel": "tg_saved", "ok": False, "error": str(exc)[:200]}
-                    )
-            fn = notify_fn if notify_fn is not None else dispatch_notifications
+        notifications: list[dict] = []
+        notify_payload: tuple[str, str, dict] | None = None
+        notify_on = str(task.get("notify_on") or "all").strip().lower()
+        if notify_on not in ("all", "fail", "none"):
+            notify_on = "all"
+        should_notify = notify_on == "all" or (notify_on == "fail" and (status == "failed" or low_balance))
+        if should_notify:
             try:
-                if fn is dispatch_notifications:
-                    cfg_for_notify = copy.deepcopy(cfg)
-                    notify_part = cfg_for_notify.setdefault("notify", {})
-                    if isinstance(notify_part, dict):
-                        tg_part = notify_part.setdefault("tg_saved", {})
-                        if isinstance(tg_part, dict):
-                            tg_part["enabled"] = False
-                else:
-                    cfg_for_notify = cfg
-                dispatched = await asyncio.to_thread(fn, cfg_for_notify, title, body, event)
-                if isinstance(dispatched, list):
-                    notifications.extend(dispatched)
-                elif isinstance(dispatched, dict):
-                    notifications.append(dispatched)
+                notify_payload = _build_notification(
+                    task,
+                    status,
+                    reply,
+                    error,
+                    run_at,
+                    balance=balance,
+                    balance_threshold=balance_threshold,
+                    low_balance=low_balance,
+                )
+                title, body, _ = notify_payload
+                notify_cfg = cfg.get("notify") if isinstance(cfg.get("notify"), dict) else {}
+                tg_section = notify_cfg.get("tg_saved") if isinstance(notify_cfg.get("tg_saved"), dict) else {}
+                tg_enabled = bool(tg_section.get("enabled"))
+                if tg_enabled and active_client is not None:
+                    try:
+                        tg_result = await send_saved_message(active_client, f"{title}\n\n{body}")
+                        notifications.append(_normalize_channel_result("tg_saved", tg_result))
+                    except Exception as exc:
+                        notifications.append(
+                            {"channel": "tg_saved", "ok": False, "error": str(exc)[:200]}
+                        )
             except Exception as exc:
-                append_log(f"[{_timestamp(tz_name)}] [{task_id}] 通知发送异常: {exc}")
+                append_log(f"[{_timestamp(tz_name)}] [{task_id}] 通知组装异常: {exc}")
+    finally:
+        # 外部 HTTP 通知前先断开 TG 并释放 session.lock
+        await client_stack.aclose()
+
+    if notify_payload is not None:
+        title, body, event = notify_payload
+        fn = notify_fn if notify_fn is not None else dispatch_notifications
+        try:
+            if fn is dispatch_notifications:
+                cfg_for_notify = copy.deepcopy(cfg)
+                notify_part = cfg_for_notify.setdefault("notify", {})
+                if isinstance(notify_part, dict):
+                    tg_part = notify_part.setdefault("tg_saved", {})
+                    if isinstance(tg_part, dict):
+                        tg_part["enabled"] = False
+            else:
+                cfg_for_notify = cfg
+            dispatched = await asyncio.to_thread(fn, cfg_for_notify, title, body, event)
+            if isinstance(dispatched, list):
+                notifications.extend(dispatched)
+            elif isinstance(dispatched, dict):
+                notifications.append(dispatched)
         except Exception as exc:
-            append_log(f"[{_timestamp(tz_name)}] [{task_id}] 通知组装异常: {exc}")
+            append_log(f"[{_timestamp(tz_name)}] [{task_id}] 通知发送异常: {exc}")
 
     return {
         "task_id": task_id,
@@ -495,24 +559,28 @@ async def run_tasks(
     if not pending:
         return [item for item in ordered if item is not None]
 
-    client = create_client(cfg)
-    await client.connect()
-    try:
-        is_auth = getattr(client, "is_user_authorized", None)
-        if callable(is_auth) and not await is_auth():
-            raise RuntimeError("Telegram 未登录，请先执行 tgq login")
+    if force or no_delay:
+        async with _tg_client.open_client(cfg) as client:
+            is_auth = getattr(client, "is_user_authorized", None)
+            if callable(is_auth) and not await is_auth():
+                raise RuntimeError("Telegram 未登录，请先执行 tgq login")
+            for index, task in pending:
+                ordered[index] = await run_task(
+                    task,
+                    cfg,
+                    state,
+                    client=client,
+                    force=force,
+                    no_delay=no_delay,
+                )
+    else:
         for index, task in pending:
             ordered[index] = await run_task(
                 task,
                 cfg,
                 state,
-                client=client,
+                client=None,
                 force=force,
                 no_delay=no_delay,
             )
-    finally:
-        try:
-            await client.disconnect()
-        except Exception:
-            pass
     return [item for item in ordered if item is not None]

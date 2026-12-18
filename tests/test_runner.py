@@ -457,6 +457,8 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
     async def test_delay_crossing_midnight_and_invalid_notify_on_and_sci_balance(self):
         self.assertAlmostEqual(runner.extract_balance("余额：1.5e-3"), 0.0015)
         self.assertAlmostEqual(runner.extract_balance("余额：$1e3"), 1000.0)
+        self.assertAlmostEqual(runner.extract_balance("bal=1.5e-3 USD", r"bal=([0-9eE.+-]+)"), 0.0015)
+        self.assertAlmostEqual(runner.extract_balance("bal=$2.5E2", r"bal=\$[0-9.]+E\d+"), 250.0)
         self.assertIsNone(runner.extract_balance("余额：$1", "a" * 201))
 
         times = iter([
@@ -500,6 +502,44 @@ class StateConcurrencyTests(unittest.TestCase):
                 loaded = config.load_state()
                 self.assertIn("t1", loaded["tasks"])
                 self.assertIn("t2", loaded["tasks"])
+
+    def test_run_task_skips_when_already_running(self):
+        import asyncio
+        import os
+        import tempfile
+        from tgq_cli import config
+
+        async def scenario():
+            with tempfile.TemporaryDirectory() as tmp:
+                with mock.patch.dict(os.environ, {"TGQ_HOME": tmp}):
+                    started = asyncio.Event()
+                    release = asyncio.Event()
+                    calls = []
+
+                    async def slow_send(client, task):
+                        calls.append(task["id"])
+                        started.set()
+                        await release.wait()
+                        return {"ok": True, "reply": "ok"}
+
+                    task = {"id": "t_lock", "name": "LockTask", "chat_id": 1, "command": "/c", "notify_on": "none"}
+                    cfg = {"timezone": "UTC", "notify": {}}
+                    first = asyncio.create_task(
+                        runner.run_task(task, cfg, {"tasks": {}}, client=object(), no_delay=True, send_fn=slow_send)
+                    )
+                    await started.wait()
+                    second_res = await runner.run_task(
+                        task, cfg, {"tasks": {}}, client=object(), no_delay=True, send_fn=slow_send
+                    )
+                    release.set()
+                    first_res = await first
+                    if config.fcntl is not None:
+                        self.assertEqual(second_res["status"], "skipped")
+                        self.assertEqual(second_res["reason"], "already_running")
+                        self.assertEqual(calls, ["t_lock"])
+                    self.assertEqual(first_res["status"], "ok")
+
+        asyncio.run(scenario())
 
 
 if __name__ == "__main__":

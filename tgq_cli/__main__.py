@@ -9,6 +9,7 @@ import sys
 
 from . import __version__, qqbot_qr, scheduler, tg_client, ui
 from .config import (
+    find_bin_dir,
     find_task,
     generate_task_id,
     get_install_dir,
@@ -150,7 +151,7 @@ def cmd_add(args) -> int:
         task_id = args.id
     else:
         task_id = generate_task_id(existing_ids)
-    cron = (args.cron or "5 8 * * *").strip()
+    cron = (args.cron or scheduler.default_cron_for_system()).strip()
     if not scheduler.validate_cron(cron):
         ui.err("cron 表达式无效（需要标准 5 段）")
         return 1
@@ -179,6 +180,9 @@ def cmd_add(args) -> int:
     tasks.append(task)
     save_config(cfg)
     ui.ok(f"已添加任务 {task_id}: {name}")
+    ui.info(
+        f"定时: {cron} | 系统时区: {scheduler.system_tz_label()} | 配置时区: {cfg.get('timezone') or 'Asia/Shanghai'}"
+    )
     if args.sync:
         try:
             lines = scheduler.sync_crontab(cfg)
@@ -401,20 +405,29 @@ def cmd_config(args) -> int:
 
 
 def cmd_update(args) -> int:
-    install_sh = get_install_dir() / "install.sh"
+    install_dir = get_install_dir()
+    install_sh = install_dir / "install.sh"
     if not install_sh.exists():
         ui.err(f"未找到安装脚本: {install_sh}")
         return 1
-    proc = subprocess.run(["bash", str(install_sh), "--update"], check=False)
+    command = ["bash", str(install_sh), "--update", "--dir", str(install_dir)]
+    bin_dir = find_bin_dir(install_dir)
+    if bin_dir is not None:
+        command.extend(["--bin", str(bin_dir)])
+    proc = subprocess.run(command, check=False)
     return int(proc.returncode)
 
 
 def cmd_uninstall(args) -> int:
-    install_sh = get_install_dir() / "install.sh"
+    install_dir = get_install_dir()
+    install_sh = install_dir / "install.sh"
     if not install_sh.exists():
         ui.err(f"未找到安装脚本: {install_sh}")
         return 1
-    command = ["bash", str(install_sh), "--uninstall"]
+    command = ["bash", str(install_sh), "--uninstall", "--dir", str(install_dir)]
+    bin_dir = find_bin_dir(install_dir)
+    if bin_dir is not None:
+        command.extend(["--bin", str(bin_dir)])
     if args.yes:
         command.append("--yes")
     proc = subprocess.run(command, check=False)
@@ -451,7 +464,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_add.add_argument("--chat", default="")
     p_add.add_argument("--title", default="")
     p_add.add_argument("--command", default="/checkin@HyVPS_Bot")
-    p_add.add_argument("--cron", default="5 8 * * *")
+    p_add.add_argument("--cron", default=None)
     p_add.add_argument("--delay-min", type=int, default=0)
     p_add.add_argument("--delay-max", type=int, default=1800)
     p_add.add_argument("--wait-reply", type=int, default=15)

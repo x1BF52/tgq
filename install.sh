@@ -17,6 +17,8 @@ fi
 MODE="install"
 LOCAL=0
 ASSUME_YES=0
+DIR_EXPLICIT=0
+BIN_EXPLICIT=0
 TMP_DIR=""
 
 cleanup() {
@@ -57,18 +59,22 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --dir)
       INSTALL_DIR="${2:?--dir 需要路径}"
+      DIR_EXPLICIT=1
       shift 2
       ;;
     --dir=*)
       INSTALL_DIR="${1#*=}"
+      DIR_EXPLICIT=1
       shift
       ;;
     --bin)
       BIN_DIR="${2:?--bin 需要路径}"
+      BIN_EXPLICIT=1
       shift 2
       ;;
     --bin=*)
       BIN_DIR="${1#*=}"
+      BIN_EXPLICIT=1
       shift
       ;;
     --repo)
@@ -130,6 +136,28 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+
+if [[ ("$MODE" == "update" || "$MODE" == "uninstall") && "$DIR_EXPLICIT" -eq 0 ]]; then
+  _self="${BASH_SOURCE[0]:-}"
+  if [[ -n "$_self" && -f "$_self" ]]; then
+    _self_dir="$(cd "$(dirname "$_self")" && pwd)"
+    if [[ -f "$_self_dir/tgq" && -d "$_self_dir/tgq_cli" ]]; then
+      INSTALL_DIR="$_self_dir"
+    fi
+  fi
+fi
+if [[ ("$MODE" == "update" || "$MODE" == "uninstall") && "$BIN_EXPLICIT" -eq 0 ]]; then
+  for _cand in "/usr/local/bin/tgq" "$HOME/.local/bin/tgq"; do
+    if [[ -L "$_cand" ]]; then
+      _target="$(readlink -f "$_cand" 2>/dev/null || true)"
+      _expect="$(readlink -f "$INSTALL_DIR/tgq" 2>/dev/null || printf '%s' "$INSTALL_DIR/tgq")"
+      if [[ -n "$_target" && "$_target" == "$_expect" ]]; then
+        BIN_DIR="$(dirname "$_cand")"
+        break
+      fi
+    fi
+  done
+fi
 
 ensure_deps() {
   local need_python=0 need_venv=0 need_curl=0 need_tar=0 need_ca=0
@@ -298,12 +326,22 @@ do_uninstall() {
   fi
 
   if [[ -x "$INSTALL_DIR/tgq" ]]; then
-    "$INSTALL_DIR/tgq" cron rm >/dev/null 2>&1 || true
-  elif command -v tgq >/dev/null 2>&1; then
-    tgq cron rm >/dev/null 2>&1 || true
+    if ! "$INSTALL_DIR/tgq" cron rm >/dev/null 2>&1; then
+      warn "自动移除 crontab 失败，请手工执行 crontab -e 删除 # >>> tgq >>> 与 # <<< tgq <<< 之间的内容"
+    fi
+  else
+    warn "未找到 $INSTALL_DIR/tgq，请确认是否需要手工清理 crontab 中的 tgq 块"
   fi
 
-  rm -f "$BIN_DIR/tgq" || true
+  if [[ -L "$BIN_DIR/tgq" ]]; then
+    local link_target=""
+    local expect_target=""
+    link_target="$(readlink -f "$BIN_DIR/tgq" 2>/dev/null || true)"
+    expect_target="$(readlink -f "$INSTALL_DIR/tgq" 2>/dev/null || printf '%s' "$INSTALL_DIR/tgq")"
+    if [[ -z "$link_target" || "$link_target" == "$expect_target" ]]; then
+      rm -f "$BIN_DIR/tgq" || true
+    fi
+  fi
   if [[ -e "$INSTALL_DIR" ]]; then
     if [[ "$keep_data" -eq 1 && -d "$INSTALL_DIR/data" ]]; then
       local entry=""
@@ -347,6 +385,10 @@ chmod 700 "$INSTALL_DIR/data" "$INSTALL_DIR/data/logs" 2>/dev/null || true
 PYTHON_BIN="$(command -v python3 || true)"
 if [[ -z "$PYTHON_BIN" ]]; then
   err "未找到 python3，请先安装 Python 3.10+"
+  exit 1
+fi
+if ! "$PYTHON_BIN" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)'; then
+  err "需要 Python 3.10+，当前版本: $("$PYTHON_BIN" --version 2>&1)"
   exit 1
 fi
 

@@ -223,6 +223,25 @@ class ConfigTests(unittest.TestCase):
         )
         self.assertRegex(config.today_str("Asia/Shanghai"), r"^\d{4}-\d{2}-\d{2}$")
 
+    def test_load_state_corrupt_creates_backup_and_nonblocking_lock(self):
+        cfg_dir = config.ensure_data_dir()
+        state_path = cfg_dir / "state.json"
+        state_path.write_text("{bad", encoding="utf-8")
+        with mock.patch("sys.stderr"):
+            loaded = config.load_state()
+        self.assertEqual(loaded, {"tasks": {}})
+        bak = cfg_dir / "state.json.bak"
+        self.assertTrue(bak.is_file())
+        self.assertEqual(bak.read_text(encoding="utf-8"), "{bad")
+
+        with config.file_lock("test.lock", blocking=False) as first:
+            self.assertTrue(first)
+            with config.file_lock("test.lock", blocking=False) as second:
+                if config.fcntl is not None:
+                    self.assertFalse(second)
+        with config.file_lock("test.lock", blocking=False) as third:
+            self.assertTrue(third)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -15,6 +15,7 @@ from zoneinfo import ZoneInfo
 from . import __version__, notify, qqbot_qr, runner, scheduler, tg_client, ui
 from .config import (
     ensure_data_dir,
+    find_bin_dir,
     find_task,
     generate_task_id,
     get_data_dir,
@@ -588,8 +589,7 @@ def _task_add(cfg: dict) -> None:
     chat_id, chat_title = picked
     name = ui.ask("任务名称", chat_title or str(chat_id))
     command = ui.ask("签到命令", "/checkin@HyVPS_Bot")
-    sys_tz = scheduler.system_tz_label().upper()
-    default_cron = "5 0 * * *" if sys_tz in ("UTC", "ETC/UTC", "GMT") else "5 8 * * *"
+    default_cron = scheduler.default_cron_for_system()
     cron = _ask_cron(default_cron)
     delay_min, delay_max = 0, 1800
     wait_reply, reply_from = 15, ""
@@ -1033,11 +1033,10 @@ def _webhook_settings(cfg: dict) -> None:
         return
     url = ui.ask("Webhook URL（http / https）", str(webhook.get("url") or "")).strip()
     if url:
-        parsed = urllib.parse.urlsplit(url)
-        if parsed.scheme.lower() in ("http", "https") and parsed.hostname:
+        if notify.is_valid_webhook_url(url):
             webhook["url"] = url
         else:
-            ui.warn("Webhook URL 无效，保持原值")
+            ui.warn("Webhook URL 无效（仅支持 http/https，且不能包含 user:pass@），保持原值")
     headers_default = json.dumps(webhook.get("headers") or {}, ensure_ascii=False)
     raw_headers = ui.ask("自定义请求头 JSON", headers_default).strip()
     try:
@@ -1188,15 +1187,20 @@ def _menu_config(cfg: dict) -> None:
 
 
 def _menu_update(cfg: dict) -> None:
-    install_sh = get_install_dir() / "install.sh"
+    install_dir = get_install_dir()
+    install_sh = install_dir / "install.sh"
     if not install_sh.exists():
         ui.err(f"未找到安装脚本: {install_sh}")
         return
     ui.info("更新将调用 install.sh --update；支持通过 TGQ_GH_PROXY / TGQ_PIP_INDEX 指定镜像。")
     if not ui.confirm("是否继续更新 tgq？", True):
         return
+    command = ["bash", str(install_sh), "--update", "--dir", str(install_dir)]
+    bin_dir = find_bin_dir(install_dir)
+    if bin_dir is not None:
+        command.extend(["--bin", str(bin_dir)])
     try:
-        proc = subprocess.run(["bash", str(install_sh), "--update"], check=False)
+        proc = subprocess.run(command, check=False)
     except Exception as exc:
         ui.err(f"更新失败: {exc}")
         return

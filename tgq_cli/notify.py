@@ -56,7 +56,7 @@ def is_valid_https_url(raw: str) -> bool:
         return False
 
 
-def _is_valid_webhook_url(raw: str) -> bool:
+def is_valid_webhook_url(raw: str) -> bool:
     try:
         text = str(raw).strip()
         if not text:
@@ -73,6 +73,9 @@ def _is_valid_webhook_url(raw: str) -> bool:
         return True
     except Exception:
         return False
+
+
+_is_valid_webhook_url = is_valid_webhook_url
 
 
 def sanitize_qq_urls(text: str) -> str:
@@ -520,7 +523,7 @@ def send_webhook(
     if not isinstance(cfg_wh, dict):
         return {"ok": False, "error": "channel not configured"}
     url = str(cfg_wh.get("url") or "").strip()
-    if not _is_valid_webhook_url(url):
+    if not is_valid_webhook_url(url):
         return {"ok": False, "error": "invalid webhook URL"}
 
     headers: dict[str, str] = {}

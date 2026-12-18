@@ -103,6 +103,19 @@ class SchedulerTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             scheduler.build_cron_lines(cfg, tgq_bin="/opt/tgq", data_dir=Path("/tmp/bad\npath"))
 
+    def test_default_cron_for_system_and_corrupt_current_block(self):
+        import os
+        from unittest import mock
+
+        with mock.patch.dict(os.environ, {"TZ": "UTC"}):
+            self.assertEqual(scheduler.default_cron_for_system(), "5 0 * * *")
+        with mock.patch.dict(os.environ, {"TZ": "Asia/Shanghai"}):
+            self.assertEqual(scheduler.default_cron_for_system(), "5 8 * * *")
+        with mock.patch.object(scheduler, "read_crontab", return_value="# >>> tgq >>>\n0 0 * * * x\n"):
+            with self.assertRaises(ValueError):
+                scheduler.get_current_block()
+            self.assertFalse(scheduler.is_synced({"tasks": []}))
+
     def test_merge_crontab_removes_block_when_empty(self):
         existing = (
             "MAILTO=me\n"

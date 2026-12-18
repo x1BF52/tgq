@@ -64,9 +64,17 @@ class TgClientTests(unittest.IsolatedAsyncioTestCase):
                 sender=SimpleNamespace(username="random_user", id=9, bot=False),
             )
             await handlers[0](human_ev)
+            # Unknown sender (no username / no sender info) should also be ignored
+            unknown_ev = SimpleNamespace(
+                id=102,
+                reply_to_msg_id=100,
+                raw_text="余额：$0.02 匿名",
+                sender=None,
+            )
+            await handlers[0](unknown_ev)
             # Target bot reply should match
             bot_ev = SimpleNamespace(
-                id=102,
+                id=103,
                 reply_to_msg_id=100,
                 raw_text="签到成功 余额：$3.22",
                 sender=SimpleNamespace(username="HyVPS_Bot", id=42, bot=True),
@@ -82,6 +90,35 @@ class TgClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(res["ok"])
         self.assertEqual(res["reply"], "签到成功 余额：$3.22")
         self.assertEqual(handlers, [])
+
+    def test_build_proxy_arg_rejects_unknown_scheme_and_invalid_port(self):
+        fake_socks = ModuleType("python_socks")
+        fake_socks.ProxyType = SimpleNamespace(SOCKS5="s5", SOCKS4="s4", HTTP="http")
+        with mock.patch.dict(sys.modules, {"python_socks": fake_socks}):
+            with self.assertRaises(ValueError):
+                tg_client.build_proxy_arg({"enabled": True, "scheme": "socks6", "host": "127.0.0.1", "port": 1080})
+            with self.assertRaises(ValueError):
+                tg_client.build_proxy_arg({"enabled": True, "scheme": "socks5", "host": "127.0.0.1", "port": 70000})
+            with self.assertRaises(ValueError):
+                tg_client.build_proxy_arg({"enabled": True, "scheme": "socks5", "host": "127.0.0.1", "port": "bad"})
+            ok = tg_client.build_proxy_arg({"enabled": True, "scheme": "socks4", "host": "127.0.0.1", "port": 1080})
+            self.assertEqual(ok[0], "s4")
+
+    def test_create_client_hardens_session_permissions(self):
+        fake_telethon = ModuleType("telethon")
+
+        def fake_ctor(path, api_id, api_hash, proxy=None):
+            Path(path + ".session").write_bytes(b"db")
+            return SimpleNamespace(path=path)
+
+        fake_telethon.TelegramClient = fake_ctor
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {"TGQ_HOME": tmp}), mock.patch.dict(
+                sys.modules, {"telethon": fake_telethon}
+            ):
+                tg_client.create_client({"telegram": {"api_id": 123, "api_hash": "abc"}})
+                mode = (Path(tmp) / "tgq.session").stat().st_mode & 0o777
+                self.assertEqual(mode, 0o600)
 
 
 if __name__ == "__main__":

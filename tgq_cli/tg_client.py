@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import re
+from contextlib import asynccontextmanager
 
-from .config import ensure_data_dir, get_data_dir, harden_session_file, session_path
+from .config import ensure_data_dir, file_lock, get_data_dir, harden_session_file, session_path
 
 _CMD_BOT_RE = re.compile(r"^/[A-Za-z0-9_]+@([A-Za-z0-9_]{3,})\b")
 _SESSION_FILENAMES = ("tgq.session", "tgq.session-journal", "tgq.session-wal", "tgq.session-shm")
@@ -30,11 +32,24 @@ def build_proxy_arg(proxy_cfg: dict) -> tuple | None:
     except ImportError as exc:
         raise RuntimeError("缺少 python-socks 依赖，请运行: pip install -r requirements.txt") from exc
     scheme = str(proxy_cfg.get("scheme") or "socks5").strip().lower()
-    proxy_type = ProxyType.HTTP if scheme == "http" else ProxyType.SOCKS5
-    try:
-        port = int(proxy_cfg.get("port") or 1080)
-    except (TypeError, ValueError):
+    scheme_map = {
+        "socks5": ProxyType.SOCKS5,
+        "socks4": ProxyType.SOCKS4,
+        "http": ProxyType.HTTP,
+    }
+    if scheme not in scheme_map:
+        raise ValueError(f"不支持的代理协议: {scheme}（仅支持 socks5 / socks4 / http）")
+    proxy_type = scheme_map[scheme]
+    raw_port = proxy_cfg.get("port")
+    if raw_port in (None, ""):
         port = 1080
+    else:
+        try:
+            port = int(raw_port)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"代理端口无效: {raw_port}（需为 1~65535）") from exc
+    if not (1 <= port <= 65535):
+        raise ValueError(f"代理端口无效: {port}（需为 1~65535）")
     username = str(proxy_cfg.get("username") or "").strip() or None
     password = str(proxy_cfg.get("password") or "") or None
     return (proxy_type, host, port, True, username, password)
@@ -55,12 +70,36 @@ def create_client(cfg: dict):
         raise RuntimeError("api_id 必须是正整数") from exc
     ensure_data_dir()
     proxy = build_proxy_arg(cfg.get("proxy") if isinstance(cfg.get("proxy"), dict) else {})
-    return telethon.TelegramClient(
-        str(session_path()),
-        api_id_int,
-        api_hash,
-        proxy=proxy,
-    )
+    old_umask = os.umask(0o077)
+    try:
+        client = telethon.TelegramClient(
+            str(session_path()),
+            api_id_int,
+            api_hash,
+            proxy=proxy,
+        )
+    finally:
+        os.umask(old_umask)
+        harden_session_file()
+    return client
+
+
+@asynccontextmanager
+async def open_client(cfg: dict):
+    with file_lock("session.lock"):
+        client = create_client(cfg)
+        try:
+            await client.connect()
+        finally:
+            harden_session_file()
+        try:
+            yield client
+        finally:
+            try:
+                await client.disconnect()
+            except Exception:
+                pass
+            harden_session_file()
 
 
 def _format_user(me: object) -> str:
@@ -74,9 +113,7 @@ def _format_user(me: object) -> str:
 
 
 async def login_interactive(cfg: dict, *, ask_fn, ask_secret_fn, info_fn, ok_fn) -> str:
-    client = create_client(cfg)
-    await client.connect()
-    try:
+    async with open_client(cfg) as client:
         if not await client.is_user_authorized():
             tg = cfg.setdefault("telegram", {})
             phone = str(tg.get("phone") or "").strip()
@@ -100,26 +137,14 @@ async def login_interactive(cfg: dict, *, ask_fn, ask_secret_fn, info_fn, ok_fn)
         harden_session_file()
         ok_fn(f"登录成功: {display}")
         return display
-    finally:
-        try:
-            await client.disconnect()
-        except Exception:
-            pass
 
 
 async def get_login_status(cfg: dict) -> tuple[bool, str]:
-    client = create_client(cfg)
-    await client.connect()
-    try:
+    async with open_client(cfg) as client:
         if not await client.is_user_authorized():
             return False, "未登录"
         me = await client.get_me()
         return True, _format_user(me)
-    finally:
-        try:
-            await client.disconnect()
-        except Exception:
-            pass
 
 
 def _remove_session_files() -> None:
@@ -134,25 +159,16 @@ def _remove_session_files() -> None:
 
 
 async def logout(cfg: dict) -> None:
-    client = None
     try:
-        client = create_client(cfg)
-        await client.connect()
-        if await client.is_user_authorized():
-            await client.log_out()
+        async with open_client(cfg) as client:
+            if await client.is_user_authorized():
+                await client.log_out()
     finally:
-        if client is not None:
-            try:
-                await client.disconnect()
-            except Exception:
-                pass
         _remove_session_files()
 
 
 async def list_groups(cfg: dict, limit: int = 50) -> list[dict]:
-    client = create_client(cfg)
-    await client.connect()
-    try:
+    async with open_client(cfg) as client:
         dialogs = await client.get_dialogs(limit=limit)
         groups: list[dict] = []
         for dialog in dialogs or []:
@@ -168,11 +184,6 @@ async def list_groups(cfg: dict, limit: int = 50) -> list[dict]:
                 }
             )
         return groups
-    finally:
-        try:
-            await client.disconnect()
-        except Exception:
-            pass
 
 
 def _parse_chat_target(chat_id: object) -> object:
@@ -286,12 +297,10 @@ async def send_checkin(client, task: dict) -> dict:
             return await sender_matches(event, sent, reply_from, require_after=True)
         if is_reply:
             if inferred_bot:
-                username, _, is_bot = await get_sender_info(event)
-                if username:
-                    return username == inferred_bot
-                return is_bot is not False
+                username, _, _ = await get_sender_info(event)
+                return bool(username) and username == inferred_bot
             _, _, is_bot = await get_sender_info(event)
-            return is_bot is not False
+            return is_bot is True
         return False
 
     async def handler(event) -> None:

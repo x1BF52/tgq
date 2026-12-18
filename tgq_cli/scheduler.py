@@ -191,21 +191,32 @@ def get_current_block() -> list[str]:
     for line in text.splitlines():
         stripped = line.strip()
         if stripped == BLOCK_START:
+            if in_block:
+                raise ValueError("crontab 中存在嵌套或未闭合的 tgq 标记块")
             in_block = True
             continue
         if stripped == BLOCK_END:
+            if not in_block:
+                raise ValueError("crontab 中存在多余的 tgq 结束标记")
             in_block = False
             continue
         if in_block:
             block.append(line)
+    if in_block:
+        raise ValueError("crontab 中的 tgq 标记块缺少结束标记 (# <<< tgq <<<)")
     return block
 
 
 def is_synced(cfg: dict) -> bool:
     try:
         return get_current_block() == build_cron_lines(cfg)
-    except RuntimeError:
+    except (RuntimeError, ValueError):
         return False
+
+
+def default_cron_for_system() -> str:
+    sys_tz = system_tz_label().upper()
+    return "5 0 * * *" if sys_tz in ("UTC", "ETC/UTC", "GMT") else "5 8 * * *"
 
 
 def system_tz_label() -> str:
