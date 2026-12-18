@@ -65,6 +65,20 @@ def _enabled_notify_channels(cfg: dict) -> list[str]:
     return channels
 
 
+def _on_off(flag: bool) -> str:
+    return ui.green("开") if flag else ui.gray("关")
+
+
+def _qq_error_hint(error: str) -> str:
+    text = str(error or "")
+    low = text.lower()
+    if "请求的资源不存在" in text or "11255" in text or "40011028" in text:
+        return "提示: OpenID 与当前 AppID 不匹配，或尚未在 QQ 中添加/私聊该机器人。请先用手机 QQ 打开机器人，或重新执行「链接一键绑定」更新 OpenID。"
+    if "白名单" in text or "ip" in low or "11253" in text or "not in whitelist" in low:
+        return "提示: 请到 q.qq.com 机器人后台「开发设置 → IP 白名单」添加本机公网 IP。"
+    return ""
+
+
 def print_tasks(cfg: dict, state: dict | None = None) -> None:
     tasks = cfg.get("tasks") if isinstance(cfg.get("tasks"), list) else []
     if not tasks:
@@ -74,33 +88,26 @@ def print_tasks(cfg: dict, state: dict | None = None) -> None:
         state = load_state()
     task_states = state.get("tasks") if isinstance(state.get("tasks"), dict) else {}
     ui.hr()
-    print(
-        ui.bold(
-            f" {'序号':<4} {'ID':<9} {'名称':<14} {'群组':<18} {'命令':<20} {'cron':<14} {'延迟(s)':<11} {'状态':<4} 最近签到"
-        )
-    )
-    ui.hr()
     for index, task in enumerate(tasks, 1):
         if not isinstance(task, dict):
             continue
         task_id = str(task.get("id") or "")
-        name = str(task.get("name") or "")
+        name = str(task.get("name") or task_id)
         chat = str(task.get("chat_title") or task.get("chat_id") or "")
         command = str(task.get("command") or "")
         cron = str(task.get("cron") or "")
-        delay = f"{task.get('delay_min', 0)}~{task.get('delay_max', 0)}"
-        enabled = "启用" if task.get("enabled") else "停用"
+        dmin = task.get("delay_min", 0)
+        dmax = task.get("delay_max", 0)
+        status_badge = ui.green("启用") if task.get("enabled") else ui.yellow("停用")
         entry = task_states.get(task_id) if isinstance(task_states.get(task_id), dict) else {}
-        last = ""
+        last = "未运行"
         if entry:
-            last_date = entry.get("last_date") or "-"
+            last_date = entry.get("last_ok_date") or entry.get("last_date") or "-"
             st = entry.get("status") or "-"
             last = f"{last_date} ({st})"
-        line = (
-            f" {index:<4} {task_id:<9} {name[:14]:<14} {chat[:18]:<18} {command[:20]:<20} "
-            f"{cron[:14]:<14} {delay:<11} {enabled:<4} {last}"
-        )
-        print(line)
+        print(f" {ui.cyan(f'[{index}]')} {ui.bold(name)} {ui.gray(f'({task_id})')} · {status_badge}")
+        print(f"     群: {chat} | 命令: {command}")
+        print(f"     定时: {cron} (延迟 {dmin}~{dmax}s) | 最近: {last}")
     ui.hr()
 
 
@@ -138,7 +145,12 @@ def _print_push_results(results: list[dict]) -> None:
         if item.get("ok"):
             ui.ok(f"推送[{channel}] 成功")
         else:
-            ui.err(f"推送[{channel}] 失败: {item.get('error', '')}")
+            err_msg = str(item.get("error", ""))
+            ui.err(f"推送[{channel}] 失败: {err_msg}")
+            if channel == "qqbot":
+                hint = _qq_error_hint(err_msg)
+                if hint:
+                    ui.warn(hint)
 
 
 async def _send_tg_saved_async(cfg: dict, text: str) -> dict:
@@ -209,7 +221,7 @@ def send_test_push(cfg: dict, only: str = "all") -> list[dict]:
 def _print_header(cfg: dict) -> None:
     ui.hr()
     print(ui.cyan(ui.bold("  tgq · Telegram 个人号定时签到管理工具")))
-    print(ui.gray(f"  版本 v{__version__}"))
+    print(ui.gray(f"  版本 v{__version__} · 系统时区 {scheduler.system_tz_label()}"))
     ui.hr()
     user_info = _display_user(cfg)
     if _session_exists():
@@ -287,12 +299,16 @@ def _menu_account(cfg: dict) -> None:
             continue
         if choice == "1":
             _account_login(cfg)
+            ui.pause()
         elif choice == "2":
             _account_status(cfg)
+            ui.pause()
         elif choice == "3":
             _account_groups(cfg)
+            ui.pause()
         elif choice == "4":
             _account_logout(cfg)
+            ui.pause()
         else:
             ui.warn("无效选项")
 
@@ -407,8 +423,10 @@ def _menu_tasks(cfg: dict) -> None:
             continue
         if choice == "1":
             print_tasks(cfg)
+            ui.pause()
         elif choice == "2":
             _task_add(cfg)
+            ui.pause()
         elif choice == "3":
             _task_edit(cfg)
         elif choice == "4":
@@ -419,12 +437,50 @@ def _menu_tasks(cfg: dict) -> None:
             ui.warn("无效选项")
 
 
+def _parse_hhmm(raw: str) -> str | None:
+    m = re.fullmatch(r"(\d{1,2})[:：](\d{1,2})", raw.strip())
+    if not m:
+        return None
+    hour, minute = int(m.group(1)), int(m.group(2))
+    if 0 <= hour <= 23 and 0 <= minute <= 59:
+        return f"{minute} {hour} * * *"
+    return None
+
+
 def _ask_cron(default: str = "5 8 * * *") -> str:
+    sys_tz = scheduler.system_tz_label()
+    print(ui.gray(f"  当前系统时区: {sys_tz}（定时按系统时区触发）"))
+    print("   1. 每天 08:05（系统为北京时间/UTC+8 推荐）")
+    print("   2. 每天 00:05（系统为 UTC 时对应北京 08:05）")
+    print("   3. 输入每天时间（如 08:30）")
+    print("   4. 自定义 5 段 cron")
     while True:
-        cron = ui.ask("cron 表达式（5 段）", default).strip()
-        if scheduler.validate_cron(cron):
-            return cron
-        ui.warn("cron 格式无效，示例: 5 8 * * *")
+        raw = ui.ask("选择定时（可直接输入 08:30 或 cron）", default).strip()
+        if raw == default and scheduler.validate_cron(raw):
+            return raw
+        if raw == "1":
+            return "5 8 * * *"
+        if raw == "2":
+            return "5 0 * * *"
+        if raw == "3":
+            t_raw = ui.ask("请输入时间（HH:MM）", "08:30").strip()
+            parsed = _parse_hhmm(t_raw)
+            if parsed:
+                return parsed
+            ui.warn("时间格式无效，示例: 08:30")
+            continue
+        if raw == "4":
+            c_raw = ui.ask("请输入 5 段 cron（分 时 日 月 周）", default).strip()
+            if scheduler.validate_cron(c_raw):
+                return c_raw
+            ui.warn("cron 格式无效，示例: 5 8 * * *")
+            continue
+        parsed = _parse_hhmm(raw)
+        if parsed:
+            return parsed
+        if scheduler.validate_cron(raw):
+            return raw
+        ui.warn("输入无效，请选 1~4，或直接输入 HH:MM / 5 段 cron")
 
 
 def _ask_notify_on(default: str = "all") -> str:
@@ -435,43 +491,70 @@ def _ask_notify_on(default: str = "all") -> str:
         ui.warn("请输入 all、fail 或 none")
 
 
-def _task_add(cfg: dict) -> None:
-    tasks = cfg.setdefault("tasks", [])
-    existing_ids = {str(task.get("id")) for task in tasks if isinstance(task, dict)}
-    chat_id = None
-    chat_title = ""
+def _pick_group_target(cfg: dict) -> tuple[object, str] | None:
     if ui.confirm("是否从群列表选择目标群？", True):
+        ui.info("正在获取群组列表...")
         try:
             groups = asyncio.run(tg_client.list_groups(cfg, limit=100))
         except Exception as exc:
             ui.warn(f"获取群列表失败: {exc}")
             groups = []
         if groups:
-            for index, group in enumerate(groups, 1):
+            shown = groups
+            if len(groups) > 15:
+                kw = ui.ask(f"共 {len(groups)} 个群，输入关键词筛选（留空显示全部）", "").strip().lower()
+                if kw:
+                    filtered = [
+                        g for g in groups
+                        if kw in str(g.get("title") or "").lower()
+                        or kw in str(g.get("username") or "").lower()
+                        or kw in str(g.get("id") or "")
+                    ]
+                    if filtered:
+                        shown = filtered
+                    else:
+                        ui.warn("未匹配到群，改为显示全部")
+            for index, group in enumerate(shown, 1):
                 username = f" @{group.get('username')}" if group.get("username") else ""
                 print(f" {index:>2}. {group.get('title', '')} ({group.get('id')}){username}")
-            index = ui.ask_int("请选择群序号", 1, 1, len(groups))
-            selected = groups[index - 1]
-            chat_id = selected.get("id")
-            chat_title = str(selected.get("title") or "")
+            print("  0. 手动输入 ID / @username")
+            index = ui.ask_int("请选择群序号", 1, 0, len(shown))
+            if index > 0:
+                selected = shown[index - 1]
+                return selected.get("id"), str(selected.get("title") or "")
         else:
             ui.warn("未获取到群组，改为手动输入")
-    if chat_id is None:
-        raw_chat = ui.ask("目标群 ID 或 @username", "")
-        if not raw_chat.strip():
-            ui.warn("目标不能为空")
-            return
-        chat_id = _parse_chat_id(raw_chat)
+    raw_chat = ui.ask("目标群 ID 或 @username", "")
+    if not raw_chat.strip():
+        ui.warn("目标不能为空")
+        return None
+    return _parse_chat_id(raw_chat), ""
+
+
+def _task_add(cfg: dict) -> None:
+    tasks = cfg.setdefault("tasks", [])
+    existing_ids = {str(task.get("id")) for task in tasks if isinstance(task, dict)}
+    picked = _pick_group_target(cfg)
+    if picked is None:
+        return
+    chat_id, chat_title = picked
     name = ui.ask("任务名称", chat_title or str(chat_id))
     command = ui.ask("签到命令", "/checkin@HyVPS_Bot")
-    cron = _ask_cron("5 8 * * *")
-    delay_min = ui.ask_int("最小随机延迟秒数", 0, 0)
-    delay_max = ui.ask_int("最大随机延迟秒数", 1800, delay_min)
-    wait_reply = ui.ask_int("等待回复秒数（0 表示不等待）", 15, 0)
-    reply_from = ui.ask("仅匹配回复者用户名或 ID（留空不限）", "").strip()
-    retries = ui.ask_int("失败重试次数", 1, 0)
-    retry_delay = ui.ask_int("重试间隔秒数", 120, 1)
-    notify_on = _ask_notify_on("all")
+    sys_tz = scheduler.system_tz_label().upper()
+    default_cron = "5 0 * * *" if sys_tz in ("UTC", "ETC/UTC", "GMT") else "5 8 * * *"
+    cron = _ask_cron(default_cron)
+    delay_min, delay_max = 0, 1800
+    wait_reply, reply_from = 15, ""
+    retries, retry_delay = 1, 120
+    notify_on = "all"
+    if ui.confirm("是否修改高级项（默认: 延迟 0~1800s / 等回复 15s / 重试 1 次 / 全部通知）？", False):
+        delay_min = ui.ask_int("最小随机延迟秒数", delay_min, 0)
+        delay_max = ui.ask_int("最大随机延迟秒数", max(delay_min, delay_max), delay_min)
+        wait_reply = ui.ask_int("等待回复秒数（0 表示不等待）", wait_reply, 0)
+        reply_from = ui.ask("仅匹配回复者用户名或 ID（留空不限）", reply_from).strip()
+        retries = ui.ask_int("失败重试次数", retries, 0)
+        retry_delay = ui.ask_int("重试间隔秒数", retry_delay, 1)
+        notify_on = _ask_notify_on(notify_on)
     task_id = generate_task_id(existing_ids)
     task = make_task(
         task_id=task_id,
@@ -496,46 +579,77 @@ def _task_add(cfg: dict) -> None:
 
 
 def _task_edit(cfg: dict) -> None:
-    print_tasks(cfg)
-    task = _pick_task(cfg)
-    if not task:
+    tasks = cfg.get("tasks") if isinstance(cfg.get("tasks"), list) else []
+    if not tasks:
+        ui.info("暂无任务")
         return
-    task["name"] = ui.ask("任务名称", str(task.get("name") or ""))
-    raw_chat = ui.ask("目标群 ID 或 @username", str(task.get("chat_id") or ""))
-    task["chat_id"] = _parse_chat_id(raw_chat)
-    task["chat_title"] = ui.ask("群组标题（仅展示用）", str(task.get("chat_title") or ""))
-    task["command"] = ui.ask("签到命令", str(task.get("command") or ""))
-    task["cron"] = _ask_cron(str(task.get("cron") or "5 8 * * *"))
-    try:
-        current_min = int(task.get("delay_min", 0))
-    except (TypeError, ValueError):
-        current_min = 0
-    task["delay_min"] = ui.ask_int("最小随机延迟秒数", current_min, 0)
-    try:
-        current_max = int(task.get("delay_max", 1800))
-    except (TypeError, ValueError):
-        current_max = 1800
-    task["delay_max"] = ui.ask_int("最大随机延迟秒数", current_max, task["delay_min"])
-    try:
-        current_wait = int(task.get("wait_reply", 15))
-    except (TypeError, ValueError):
-        current_wait = 15
-    task["wait_reply"] = ui.ask_int("等待回复秒数（0 表示不等待）", current_wait, 0)
-    task["reply_from"] = ui.ask("仅匹配回复者用户名或 ID（留空不限）", str(task.get("reply_from") or "")).strip()
-    try:
-        current_retries = int(task.get("retries", 1))
-    except (TypeError, ValueError):
-        current_retries = 1
-    task["retries"] = ui.ask_int("失败重试次数", current_retries, 0)
-    try:
-        current_retry_delay = int(task.get("retry_delay", 120))
-    except (TypeError, ValueError):
-        current_retry_delay = 120
-    task["retry_delay"] = ui.ask_int("重试间隔秒数", current_retry_delay, 1)
-    task["notify_on"] = _ask_notify_on(str(task.get("notify_on") or "all"))
-    save_config(cfg)
-    ui.ok("任务已更新")
-    _ask_sync_cron(cfg)
+    if len(tasks) == 1:
+        task = tasks[0]
+    else:
+        print_tasks(cfg)
+        task = _pick_task(cfg)
+        if not task:
+            return
+    cron_changed = False
+    while True:
+        print()
+        ui.hr()
+        print(ui.cyan(ui.bold(f" 编辑任务: {task.get('name')} ({task.get('id')})")))
+        print(f" 1. 任务名称   : {task.get('name') or '-'}")
+        print(f" 2. 目标群     : {task.get('chat_title') or '-'} ({task.get('chat_id')})")
+        print(f" 3. 签到命令   : {task.get('command') or '-'}")
+        print(f" 4. 定时       : {task.get('cron') or '-'}")
+        print(f" 5. 随机延迟   : {task.get('delay_min', 0)}~{task.get('delay_max', 0)} 秒")
+        print(f" 6. 等待回复   : {task.get('wait_reply', 15)} 秒（限定回复者: {task.get('reply_from') or '不限'}）")
+        print(f" 7. 重试设置   : {task.get('retries', 1)} 次，间隔 {task.get('retry_delay', 120)} 秒")
+        print(f" 8. 通知策略   : {task.get('notify_on') or 'all'}")
+        print(" 0. 完成返回")
+        try:
+            choice = ui.ask("选择要修改的项", "0").strip().lower()
+        except ui.UserCancelled:
+            break
+        if choice in ("0", "q", ""):
+            break
+        if choice == "1":
+            task["name"] = ui.ask("任务名称", str(task.get("name") or ""))
+        elif choice == "2":
+            picked = _pick_group_target(cfg)
+            if picked is not None:
+                task["chat_id"], title = picked
+                if title:
+                    task["chat_title"] = title
+                else:
+                    task["chat_title"] = ui.ask("群组标题（仅展示用）", str(task.get("chat_title") or ""))
+        elif choice == "3":
+            task["command"] = ui.ask("签到命令", str(task.get("command") or ""))
+        elif choice == "4":
+            new_cron = _ask_cron(str(task.get("cron") or "5 8 * * *"))
+            if new_cron != task.get("cron"):
+                task["cron"] = new_cron
+                cron_changed = True
+        elif choice == "5":
+            cur_min = int(task.get("delay_min", 0) or 0)
+            cur_max = int(task.get("delay_max", 1800) or 0)
+            task["delay_min"] = ui.ask_int("最小随机延迟秒数", cur_min, 0)
+            task["delay_max"] = ui.ask_int("最大随机延迟秒数", max(cur_max, task["delay_min"]), task["delay_min"])
+        elif choice == "6":
+            cur_wait = int(task.get("wait_reply", 15) or 0)
+            task["wait_reply"] = ui.ask_int("等待回复秒数（0 表示不等待）", cur_wait, 0)
+            task["reply_from"] = ui.ask("仅匹配回复者用户名或 ID（留空不限）", str(task.get("reply_from") or "")).strip()
+        elif choice == "7":
+            cur_retries = int(task.get("retries", 1) or 0)
+            cur_delay = int(task.get("retry_delay", 120) or 120)
+            task["retries"] = ui.ask_int("失败重试次数", cur_retries, 0)
+            task["retry_delay"] = ui.ask_int("重试间隔秒数", cur_delay, 1)
+        elif choice == "8":
+            task["notify_on"] = _ask_notify_on(str(task.get("notify_on") or "all"))
+        else:
+            ui.warn("无效选项")
+            continue
+        save_config(cfg)
+        ui.ok("已保存")
+    if cron_changed:
+        _ask_sync_cron(cfg)
 
 
 def _task_toggle(cfg: dict) -> None:
@@ -579,26 +693,30 @@ def _menu_run(cfg: dict) -> None:
     tasks = cfg.get("tasks") if isinstance(cfg.get("tasks"), list) else []
     if not tasks:
         ui.warn("暂无任务，请先添加任务")
+        ui.pause()
         return
     print_tasks(cfg)
-    print(" 1. 运行单个任务")
-    print(" 2. 运行全部任务")
-    print(" 0. 返回")
-    choice = ui.ask("请选择", "1").strip()
-    if choice in ("0", "q"):
-        return
-    if choice == "1":
-        task = _pick_task(cfg)
-        if not task:
+    if len(tasks) == 1:
+        only_task = tasks[0]
+        if not ui.confirm(f"立即执行「{only_task.get('name')}」？（强制执行，跳过随机延迟）", True):
             return
-        task_ids = [str(task.get("id"))]
+        task_ids = [str(only_task.get("id"))]
         run_all = False
-    elif choice == "2":
-        task_ids = None
-        run_all = True
     else:
-        ui.warn("无效选项")
-        return
+        choice = ui.ask("输入任务序号 / ID（a 全部已启用，0 返回）", "a").strip()
+        if choice.lower() in ("0", "q", ""):
+            return
+        if choice.lower() in ("a", "all"):
+            task_ids = None
+            run_all = True
+        else:
+            task = find_task(cfg, choice)
+            if not task:
+                ui.err(f"未找到任务: {choice}")
+                ui.pause()
+                return
+            task_ids = [str(task.get("id"))]
+            run_all = False
     ui.info("开始执行签到...")
     try:
         results = asyncio.run(
@@ -606,8 +724,10 @@ def _menu_run(cfg: dict) -> None:
         )
     except Exception as exc:
         ui.err(f"执行失败: {exc}")
+        ui.pause()
         return
     print_run_results(results)
+    ui.pause()
 
 
 def _menu_proxy(cfg: dict) -> None:
@@ -615,6 +735,10 @@ def _menu_proxy(cfg: dict) -> None:
     ui.info("说明：仅 Telegram 连接走代理；QQ 官方机器人与 Webhook 始终直连，不走代理。")
     enabled = ui.confirm("是否启用代理？", bool(proxy.get("enabled")))
     proxy["enabled"] = enabled
+    if not enabled:
+        save_config(cfg)
+        ui.ok("已关闭代理")
+        return
     scheme = ui.ask("代理协议（socks5 / http）", str(proxy.get("scheme") or "socks5")).strip().lower()
     if scheme in ("socks5", "http"):
         proxy["scheme"] = scheme
@@ -638,13 +762,17 @@ def _menu_proxy(cfg: dict) -> None:
 
 def _menu_notify(cfg: dict) -> None:
     while True:
+        notify_cfg = cfg.setdefault("notify", {})
+        tg_on = bool((notify_cfg.get("tg_saved") or {}).get("enabled"))
+        qq_on = bool((notify_cfg.get("qqbot") or {}).get("enabled"))
+        wh_on = bool((notify_cfg.get("webhook") or {}).get("enabled"))
         try:
             print()
             ui.hr()
             print(ui.cyan(ui.bold(" 推送设置")))
-            print(" 1. TG 收藏夹推送开关")
-            print(" 2. QQ 官方机器人设置")
-            print(" 3. 通用 Webhook 设置")
+            print(f" 1. TG 收藏夹推送 [{_on_off(tg_on)}]")
+            print(f" 2. QQ 官方机器人 [{_on_off(qq_on)}]")
+            print(f" 3. 通用 Webhook  [{_on_off(wh_on)}]")
             print(" 4. 发送测试推送")
             print(" 0. 返回")
             choice = ui.ask("请选择", "").strip()
@@ -677,19 +805,27 @@ def _menu_notify(cfg: dict) -> None:
 def _menu_qqbot(cfg: dict) -> None:
     while True:
         qq = cfg.setdefault("notify", {}).setdefault("qqbot", {})
+        enabled = bool(qq.get("enabled"))
+        md_on = bool(qq.get("markdown", True))
+        san_on = bool(qq.get("sanitize_urls", True))
+        sb_on = bool(qq.get("sandbox"))
+        has_secret = bool(qq.get("app_secret"))
         try:
             print()
             ui.hr()
             print(ui.cyan(ui.bold(" QQ 官方机器人")))
-            print(f" 当前状态: {'已启用' if qq.get('enabled') else '未启用'}")
-            print(f" AppID: {qq.get('app_id') or '-'} | Scene: {qq.get('scene') or 'c2c'} | Target: {qq.get('target') or '-'}")
-            print(" 1. 开启 / 关闭 QQ 机器人推送")
-            print(" 2. 手动填写 AppID / AppSecret / Scene / Target")
-            print(" 3. 切换 Markdown")
-            print(" 4. 切换 URL 清洗")
-            print(" 5. 切换 Sandbox")
-            print(" 6. 链接一键绑定（获取 AppID / AppSecret）")
-            print(" 7. 高级：API Server / Token URL")
+            print(f" AppID: {qq.get('app_id') or '-'} | Secret: {'已设置' if has_secret else '未设置'}")
+            print(f" Scene: {qq.get('scene') or 'c2c'} | Target: {qq.get('target') or '-'}")
+            ui.hr()
+            print(f" 1. 启用 / 关闭 [{_on_off(enabled)}]")
+            print(" 2. 链接一键绑定（推荐，自动填 AppID/Secret/OpenID）")
+            print(" 3. 立即发送测试推送")
+            print(" 4. 手动修改 AppID / AppSecret / Scene / Target")
+            print(" 5. 单独修改 Target (OpenID)")
+            print(f" 6. Markdown 渲染 [{_on_off(md_on)}]")
+            print(f" 7. URL 清洗 [{_on_off(san_on)}]")
+            print(f" 8. Sandbox 沙箱 [{_on_off(sb_on)}]")
+            print(" 9. 高级：API Server / Token URL")
             print(" 0. 返回")
             choice = ui.ask("请选择", "").strip()
         except ui.UserCancelled:
@@ -699,14 +835,21 @@ def _menu_qqbot(cfg: dict) -> None:
         if choice == "":
             continue
         if choice == "1":
-            qq["enabled"] = not bool(qq.get("enabled"))
+            qq["enabled"] = not enabled
             save_config(cfg)
             ui.ok(f"QQ 机器人推送已{'启用' if qq['enabled'] else '关闭'}")
         elif choice == "2":
+            _qq_bind(cfg)
+            ui.pause()
+        elif choice == "3":
+            ui.info("正在发送 QQ 测试推送...")
+            _print_push_results(send_test_push(cfg, "qqbot"))
+            ui.pause()
+        elif choice == "4":
             app_id = ui.ask("AppID", str(qq.get("app_id") or "")).strip()
             if app_id:
                 qq["app_id"] = app_id
-            secret = ui.ask_secret("AppSecret", keep_existing=bool(qq.get("app_secret")))
+            secret = ui.ask_secret("AppSecret", keep_existing=has_secret)
             if secret is not None:
                 qq["app_secret"] = secret.strip()
             scene = ui.ask("Scene（c2c / group / channel / dms）", str(qq.get("scene") or "c2c")).strip().lower()
@@ -716,23 +859,25 @@ def _menu_qqbot(cfg: dict) -> None:
                 ui.warn("Scene 无效，保持原值")
             target = ui.ask("Target（用户 openid / 群 openid / 子频道 ID / 频道 ID）", str(qq.get("target") or "")).strip()
             qq["target"] = target
+            if qq.get("app_id") and qq.get("app_secret") and qq.get("target"):
+                qq["enabled"] = True
             save_config(cfg)
             ui.ok("QQ 机器人配置已保存")
-        elif choice == "3":
-            qq["markdown"] = not bool(qq.get("markdown", True))
-            save_config(cfg)
-            ui.ok(f"Markdown 已{'开启' if qq['markdown'] else '关闭'}")
-        elif choice == "4":
-            qq["sanitize_urls"] = not bool(qq.get("sanitize_urls", True))
-            save_config(cfg)
-            ui.ok(f"URL 清洗已{'开启' if qq['sanitize_urls'] else '关闭'}")
         elif choice == "5":
-            qq["sandbox"] = not bool(qq.get("sandbox"))
+            target = ui.ask("Target（用户 openid / 群 openid / 子频道 ID / 频道 ID）", str(qq.get("target") or "")).strip()
+            qq["target"] = target
             save_config(cfg)
-            ui.ok(f"Sandbox 已{'开启' if qq['sandbox'] else '关闭'}")
+            ui.ok("Target 已更新")
         elif choice == "6":
-            _qq_bind(cfg)
+            qq["markdown"] = not md_on
+            save_config(cfg)
         elif choice == "7":
+            qq["sanitize_urls"] = not san_on
+            save_config(cfg)
+        elif choice == "8":
+            qq["sandbox"] = not sb_on
+            save_config(cfg)
+        elif choice == "9":
             _qq_advanced(cfg)
         else:
             ui.warn("无效选项")
@@ -788,21 +933,39 @@ def _qq_bind(cfg: dict) -> None:
         ui.err(f"绑定失败: {exc}")
         return
     qq = cfg.setdefault("notify", {}).setdefault("qqbot", {})
-    qq["app_id"] = str(result.get("app_id") or "")
+    old_app_id = str(qq.get("app_id") or "")
+    new_app_id = str(result.get("app_id") or "")
+    qq["app_id"] = new_app_id
     qq["app_secret"] = str(result.get("app_secret") or "")
-    if result.get("user_openid") and str(qq.get("scene") or "c2c") == "c2c" and not qq.get("target"):
-        qq["target"] = str(result.get("user_openid"))
+    user_openid = str(result.get("user_openid") or "")
+    scene = str(qq.get("scene") or "c2c")
+    if old_app_id and new_app_id and old_app_id != new_app_id and scene == "c2c":
+        qq["target"] = ""
+    if user_openid and scene == "c2c":
+        qq["target"] = user_openid
+    qq["enabled"] = True
     save_config(cfg)
-    ui.ok("QQ 机器人绑定成功，已保存 AppID / AppSecret")
+    ui.ok("QQ 机器人绑定成功，已保存并启用")
     print(f"  AppID: {qq['app_id']}")
-    if result.get("user_openid"):
-        print(f"  User OpenID: {result['user_openid']}")
+    if user_openid:
+        print(f"  User OpenID: {user_openid}")
+        if scene != "c2c":
+            ui.warn(f"当前 scene 为 {scene}，未自动覆盖 target，请按需手动更新")
+    elif not qq.get("target"):
+        ui.warn("未返回 user_openid，请先用手机 QQ 给该机器人发一条消息或手动填写 target")
+    if qq.get("target") and ui.confirm("是否立即发送测试推送？", True):
+        ui.info("正在发送 QQ 测试推送...")
+        _print_push_results(send_test_push(cfg, "qqbot"))
 
 
 def _webhook_settings(cfg: dict) -> None:
     webhook = cfg.setdefault("notify", {}).setdefault("webhook", {})
     ui.info("Webhook 直连发送，不走 Telegram 代理。")
     webhook["enabled"] = ui.confirm("是否启用 Webhook？", bool(webhook.get("enabled")))
+    if not webhook["enabled"]:
+        save_config(cfg)
+        ui.ok("已关闭 Webhook")
+        return
     url = ui.ask("Webhook URL（http / https）", str(webhook.get("url") or "")).strip()
     if url:
         parsed = urllib.parse.urlsplit(url)
@@ -840,6 +1003,7 @@ def _menu_test_push(cfg: dict) -> None:
     ui.info("正在发送测试推送...")
     results = send_test_push(cfg, only)
     _print_push_results(results)
+    ui.pause()
 
 
 def _menu_cron(cfg: dict) -> None:
@@ -861,8 +1025,10 @@ def _menu_cron(cfg: dict) -> None:
             continue
         if choice == "1":
             _cron_show(cfg)
+            ui.pause()
         elif choice == "2":
             _sync_cron(cfg)
+            ui.pause()
         elif choice == "3":
             if ui.confirm("确定清除全部 tgq 定时任务？", False):
                 try:
@@ -870,6 +1036,7 @@ def _menu_cron(cfg: dict) -> None:
                     ui.ok("已清除 tgq 定时任务")
                 except Exception as exc:
                     ui.err(f"清除失败: {exc}")
+                ui.pause()
         else:
             ui.warn("无效选项")
 
@@ -918,14 +1085,16 @@ def _menu_logs(cfg: dict) -> None:
             continue
         reply = str(entry.get("reply") or "").replace("\n", " ")[:100]
         error = str(entry.get("error") or "").replace("\n", " ")[:100]
+        last_ok = entry.get("last_ok_date") or entry.get("last_date") or "-"
         print(
             f" {task_id} {task.get('name', '')} | 状态: {entry.get('status', '-')} | "
-            f"最近成功: {entry.get('last_date') or '-'} | 最近运行: {entry.get('last_run_at') or '-'}"
+            f"最近成功: {last_ok} | 最近运行: {entry.get('last_run_at') or '-'}"
         )
         if reply:
             print(f"   回复: {reply}")
         if error:
             print(f"   错误: {error}")
+    ui.pause()
 
 
 def _menu_config(cfg: dict) -> None:

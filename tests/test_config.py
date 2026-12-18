@@ -93,7 +93,7 @@ class ConfigTests(unittest.TestCase):
 
     def test_redact_config(self):
         original = {
-            "telegram": {"api_id": 1, "api_hash": "hash-value"},
+            "telegram": {"api_id": 1, "api_hash": "hash-value", "phone": "+8613800000000"},
             "proxy": {"password": "proxy-pass"},
             "notify": {
                 "qqbot": {"app_secret": "app-secret"},
@@ -111,6 +111,7 @@ class ConfigTests(unittest.TestCase):
         redacted = config.redact_config(original)
         self.assertEqual(original, snapshot)
         self.assertEqual(redacted["telegram"]["api_hash"], config.REDACTED)
+        self.assertEqual(redacted["telegram"]["phone"], config.REDACTED)
         self.assertEqual(redacted["proxy"]["password"], config.REDACTED)
         self.assertEqual(redacted["notify"]["qqbot"]["app_secret"], config.REDACTED)
         self.assertEqual(redacted["notify"]["webhook"]["url"], config.REDACTED)
@@ -120,7 +121,7 @@ class ConfigTests(unittest.TestCase):
         self.assertIsNone(headers["X-None"])
 
         empty_cfg = {
-            "telegram": {"api_hash": ""},
+            "telegram": {"api_hash": "", "phone": ""},
             "proxy": {"password": ""},
             "notify": {
                 "qqbot": {"app_secret": ""},

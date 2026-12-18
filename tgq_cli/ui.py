@@ -113,7 +113,7 @@ def ask_int(
 
 
 def ask_secret(prompt: str, keep_existing: bool = False) -> str | None:
-    hint = "（留空保持原值）" if keep_existing else ""
+    hint = "（留空保持原值，输入不回显）" if keep_existing else "（输入不回显）"
     try:
         value = getpass.getpass(cyan(f"{prompt}{hint}: "))
     except (EOFError, KeyboardInterrupt) as exc:
@@ -121,6 +121,15 @@ def ask_secret(prompt: str, keep_existing: bool = False) -> str | None:
     if value == "" and keep_existing:
         return None
     return value
+
+
+def pause(message: str = "按回车继续...") -> None:
+    try:
+        if not (sys.stdin.isatty() and sys.stdout.isatty()):
+            return
+        input(gray(f"\n{message}"))
+    except (EOFError, KeyboardInterrupt):
+        pass
 
 
 def confirm(prompt: str, default: bool = False) -> bool:

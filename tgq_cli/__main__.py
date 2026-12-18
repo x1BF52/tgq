@@ -296,15 +296,26 @@ def cmd_notify_qq_bind(args) -> int:
         ui.err(f"绑定失败: {exc}")
         return 1
     qq = cfg.setdefault("notify", {}).setdefault("qqbot", {})
-    qq["app_id"] = str(result.get("app_id") or "")
+    old_app_id = str(qq.get("app_id") or "")
+    new_app_id = str(result.get("app_id") or "")
+    qq["app_id"] = new_app_id
     qq["app_secret"] = str(result.get("app_secret") or "")
-    if result.get("user_openid") and str(qq.get("scene") or "c2c") == "c2c" and not qq.get("target"):
-        qq["target"] = str(result.get("user_openid"))
+    user_openid = str(result.get("user_openid") or "")
+    scene = str(qq.get("scene") or "c2c")
+    if old_app_id and new_app_id and old_app_id != new_app_id and scene == "c2c":
+        qq["target"] = ""
+    if user_openid and scene == "c2c":
+        qq["target"] = user_openid
+    qq["enabled"] = True
     save_config(cfg)
-    ui.ok("QQ 机器人绑定成功，已保存 AppID / AppSecret")
+    ui.ok("QQ 机器人绑定成功，已保存并启用")
     print(f"  AppID: {qq['app_id']}")
-    if result.get("user_openid"):
-        print(f"  User OpenID: {result['user_openid']}")
+    if user_openid:
+        print(f"  User OpenID: {user_openid}")
+        if scene != "c2c":
+            ui.warn(f"当前 scene 为 {scene}，未自动覆盖 target，请按需手动更新")
+    elif not qq.get("target"):
+        ui.warn("未返回 user_openid，请先用手机 QQ 给该机器人发一条消息或手动填写 target")
     return 0
 
 

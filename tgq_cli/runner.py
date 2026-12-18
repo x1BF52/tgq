@@ -237,9 +237,11 @@ async def run_task(
     if status == "ok":
         log_line = f"[{_timestamp(tz_name)}] [{task_id}] 成功 {task_name}"
         if reply:
-            log_line += f" | 回复: {reply[:200]}"
+            compact_reply = " ".join(reply.splitlines()).strip()
+            log_line += f" | 回复: {compact_reply[:200]}"
     else:
-        log_line = f"[{_timestamp(tz_name)}] [{task_id}] 失败 {task_name} | {error[:300]}"
+        compact_err = " ".join(error.splitlines()).strip()
+        log_line = f"[{_timestamp(tz_name)}] [{task_id}] 失败 {task_name} | {compact_err[:300]}"
     append_log(log_line)
 
     notifications: list[dict] = []

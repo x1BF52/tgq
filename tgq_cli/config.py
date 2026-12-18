@@ -186,6 +186,7 @@ def redact_config(cfg: dict) -> dict:
             container[key] = REDACTED
 
     redact_field(out.get("telegram"), "api_hash")
+    redact_field(out.get("telegram"), "phone")
     redact_field(out.get("proxy"), "password")
     notify_cfg = out.get("notify")
     if isinstance(notify_cfg, dict):
