@@ -488,6 +488,102 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(state["tasks"]["t1"]["last_ok_date"], "2024-05-07")
         self.assertEqual(len(sent_notifications), 1)
 
+    async def test_reply_semantic_classification_and_strict_mode(self):
+        self.assertEqual(runner.classify_reply("anything", wait_reply=0), "send_only")
+        self.assertEqual(runner.classify_reply("本个 UTC 日已签到过了。"), "duplicate")
+        self.assertEqual(runner.classify_reply("签到成功！+$0.01"), "success")
+        self.assertEqual(runner.classify_reply("签到失败：未绑定账号"), "failure")
+        self.assertEqual(runner.classify_reply("签到失败：今天已签到过了"), "duplicate")
+        self.assertEqual(runner.classify_reply("嗯嗯"), "unknown")
+
+        # failure reply must mark failed and NOT update last_ok_date
+        state = {"tasks": {"t1": {"last_ok_date": "2024-05-01"}}}
+        task = self.make_task(retries=0, notify_on="none")
+        res = await runner.run_task(
+            task, self.make_cfg(), state, client=object(), no_delay=True,
+            send_fn=lambda c, t: self._async({"ok": True, "reply": "签到失败：请先绑定"}),
+            now_fn=lambda: self.now,
+        )
+        self.assertTrue(res["transport_ok"])
+        self.assertTrue(res["reply_received"])
+        self.assertEqual(res["semantic_status"], "failure")
+        self.assertEqual(res["status"], "failed")
+        self.assertEqual(state["tasks"]["t1"]["last_ok_date"], "2024-05-01")
+
+        # strict mode (unknown_as_ok=False) treats empty/unknown reply as failed
+        strict_task = self.make_task(retries=0, notify_on="none", unknown_as_ok=False)
+        res2 = await runner.run_task(
+            strict_task, self.make_cfg(), {"tasks": {}}, client=object(), no_delay=True,
+            send_fn=lambda c, t: self._async({"ok": True, "reply": ""}),
+            now_fn=lambda: self.now,
+        )
+        self.assertEqual(res2["semantic_status"], "unknown")
+        self.assertEqual(res2["status"], "failed")
+
+    async def _async(self, value):
+        return value
+
+    async def test_balance_alert_dedup_and_recovery(self):
+        sent = []
+
+        def notify_fn(cfg, title, body, event):
+            sent.append((title, event))
+            return []
+
+        # first mode: alert once, suppress second, notify recovery, silence next ok
+        task = self.make_task(retries=0, notify_on="fail", balance_threshold=2.0, balance_alert_mode="first")
+        state = {"tasks": {}}
+        r1 = await runner.run_task(
+            task, self.make_cfg(), state, client=object(), no_delay=True,
+            send_fn=lambda c, t: self._async({"ok": True, "reply": "签到成功 余额：$1.0"}),
+            notify_fn=notify_fn, now_fn=lambda: self.now,
+        )
+        self.assertTrue(r1["balance_alert"])
+        self.assertEqual(len(sent), 1)
+        self.assertIn("余额不足", sent[0][0])
+
+        r2 = await runner.run_task(
+            task, self.make_cfg(), state, client=object(), force=True, no_delay=True,
+            send_fn=lambda c, t: self._async({"ok": True, "reply": "签到成功 余额：$0.5"}),
+            notify_fn=notify_fn, now_fn=lambda: self.now,
+        )
+        self.assertTrue(r2["low_balance"])
+        self.assertFalse(r2["balance_alert"])
+        self.assertEqual(len(sent), 1)
+
+        r3 = await runner.run_task(
+            task, self.make_cfg(), state, client=object(), force=True, no_delay=True,
+            send_fn=lambda c, t: self._async({"ok": True, "reply": "签到成功 余额：$5.0"}),
+            notify_fn=notify_fn, now_fn=lambda: self.now,
+        )
+        self.assertTrue(r3["balance_recovered"])
+        self.assertEqual(len(sent), 2)
+        self.assertIn("余额已恢复", sent[1][0])
+
+        # daily mode: same day suppressed, next day alerts again
+        sent.clear()
+        daily_task = self.make_task(retries=0, notify_on="fail", balance_threshold=2.0, balance_alert_mode="daily")
+        daily_state = {"tasks": {}}
+        day1 = datetime(2024, 5, 6, 4, 0, tzinfo=timezone.utc)
+        day2 = datetime(2024, 5, 7, 4, 0, tzinfo=timezone.utc)
+        await runner.run_task(
+            daily_task, self.make_cfg(), daily_state, client=object(), no_delay=True,
+            send_fn=lambda c, t: self._async({"ok": True, "reply": "签到成功 余额：$1.0"}),
+            notify_fn=notify_fn, now_fn=lambda: day1,
+        )
+        await runner.run_task(
+            daily_task, self.make_cfg(), daily_state, client=object(), force=True, no_delay=True,
+            send_fn=lambda c, t: self._async({"ok": True, "reply": "签到成功 余额：$1.0"}),
+            notify_fn=notify_fn, now_fn=lambda: day1,
+        )
+        self.assertEqual(len(sent), 1)
+        await runner.run_task(
+            daily_task, self.make_cfg(), daily_state, client=object(), no_delay=True,
+            send_fn=lambda c, t: self._async({"ok": True, "reply": "签到成功 余额：$1.0"}),
+            notify_fn=notify_fn, now_fn=lambda: day2,
+        )
+        self.assertEqual(len(sent), 2)
+
 
 class StateConcurrencyTests(unittest.TestCase):
     def test_persist_task_state_merges_without_overwriting_other_tasks(self):

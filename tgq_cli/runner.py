@@ -91,6 +91,55 @@ DEFAULT_BALANCE_RE = re.compile(
     re.IGNORECASE,
 )
 
+DEFAULT_DUPLICATE_RE = re.compile(
+    r"(?:已签到|已经签到|签到过了|重复签到|请勿重复|already\s+(?:checked\s*in|signed\s*in))",
+    re.IGNORECASE,
+)
+DEFAULT_FAILURE_RE = re.compile(
+    r"(?:签到失败|未绑定|验证失败|账号异常|黑名单|无权限|封禁|check-?in\s+failed|error\s*:|invalid)",
+    re.IGNORECASE,
+)
+DEFAULT_SUCCESS_RE = re.compile(
+    r"(?:签到成功|打卡成功|领取成功|获得|check-?in\s+success|signed\s*in)",
+    re.IGNORECASE,
+)
+
+_SEMANTIC_LABELS = {
+    "success": "成功",
+    "duplicate": "成功（今日已签）",
+    "send_only": "已发送",
+    "unknown": "结果未知",
+    "failure": "失败",
+}
+
+
+def _match_optional_regex(text: str, custom: str, default: re.Pattern[str]) -> bool:
+    pat = str(custom or "").strip()
+    if pat:
+        if len(pat) > MAX_BALANCE_REGEX_LEN:
+            return False
+        try:
+            return bool(re.search(pat, text, re.IGNORECASE))
+        except re.error:
+            return False
+    return bool(default.search(text))
+
+
+def classify_reply(reply: str, *, wait_reply: int = 15, task: dict | None = None) -> str:
+    if wait_reply <= 0:
+        return "send_only"
+    text = str(reply or "")[:MAX_BALANCE_REPLY_LEN].strip()
+    if not text:
+        return "unknown"
+    cfg = task if isinstance(task, dict) else {}
+    if _match_optional_regex(text, str(cfg.get("duplicate_regex") or ""), DEFAULT_DUPLICATE_RE):
+        return "duplicate"
+    if _match_optional_regex(text, str(cfg.get("failure_regex") or ""), DEFAULT_FAILURE_RE):
+        return "failure"
+    if _match_optional_regex(text, str(cfg.get("success_regex") or ""), DEFAULT_SUCCESS_RE):
+        return "success"
+    return "unknown"
+
 
 def format_balance(value: float) -> str:
     text = f"{float(value):.8f}".rstrip("0").rstrip(".")
@@ -157,27 +206,38 @@ def _build_notification(
     error: str,
     run_at: str,
     *,
+    semantic_status: str = "",
     balance: float | None = None,
     balance_threshold: float | None = None,
     low_balance: bool = False,
+    balance_alert: bool = False,
+    balance_recovered: bool = False,
 ) -> tuple[str, str, dict]:
     task_id = str(task.get("id") or "")
     name = str(task.get("name") or task_id)
     succeeded = status == "ok"
-    if succeeded and low_balance:
-        title = f"⚠️ 余额不足 · TG 签到成功: {name}"
+    sem = semantic_status or ("success" if succeeded else "failure")
+    sem_label = _SEMANTIC_LABELS.get(sem, "成功" if succeeded else "失败")
+    if succeeded and (balance_alert or (low_balance and not balance_recovered and not semantic_status)):
+        title = f"⚠️ 余额不足 · TG 签到{sem_label}: {name}"
+    elif succeeded and balance_recovered:
+        title = f"✅ 余额已恢复 · TG 签到{sem_label}: {name}"
     else:
-        title = f"TG 签到{'成功' if succeeded else '失败'}: {name}"
+        title = f"TG 签到{sem_label}: {name}"
     chat_label = str(task.get("chat_title") or task.get("chat_id") or "")
     lines = [
         f"任务: {name} ({task_id})",
         f"目标: {chat_label}",
         f"命令: {task.get('command', '')}",
-        f"状态: {'成功' if succeeded else '失败'}",
+        f"状态: {sem_label}",
     ]
     if low_balance and balance is not None and balance_threshold is not None:
         lines.append(
             f"⚠️ 余额报警: 当前 {format_balance(balance)} < 阈值 {format_balance(balance_threshold)}"
+        )
+    elif balance_recovered and balance is not None and balance_threshold is not None:
+        lines.append(
+            f"✅ 余额恢复: 当前 {format_balance(balance)} >= 阈值 {format_balance(balance_threshold)}"
         )
     if succeeded and reply:
         lines.append(f"回复: {reply}")
@@ -189,6 +249,7 @@ def _build_notification(
         "task_id": task_id,
         "name": name,
         "status": status,
+        "semantic_status": sem,
         "ok": succeeded,
         "chat_id": task.get("chat_id"),
         "chat_title": task.get("chat_title", ""),
@@ -198,6 +259,8 @@ def _build_notification(
         "balance": balance,
         "balance_threshold": balance_threshold,
         "low_balance": low_balance,
+        "balance_alert": balance_alert,
+        "balance_recovered": balance_recovered,
         "timestamp": run_at,
     }
     return title, body, event
@@ -381,14 +444,52 @@ async def _run_task_locked(
                 error = error_text
                 break
 
+        transport_ok = status == "ok"
+        reply_received = transport_ok and bool(reply.strip())
+        try:
+            wait_reply_val = int(task.get("wait_reply", 15))
+        except (TypeError, ValueError):
+            wait_reply_val = 15
+        if transport_ok:
+            semantic_status = classify_reply(reply, wait_reply=wait_reply_val, task=task)
+            if semantic_status == "failure":
+                status = "failed"
+                error = " ".join(reply.splitlines()).strip()[:200] or "机器人返回失败"
+            elif semantic_status == "unknown" and not bool(task.get("unknown_as_ok", True)):
+                status = "failed"
+                error = "未收到回复或无法判定签到结果"
+        else:
+            semantic_status = "failure"
+
         balance = extract_balance(reply, str(task.get("balance_regex") or "")) if (status == "ok" and reply) else None
         balance_threshold = _parse_threshold(task.get("balance_threshold"))
-        low_balance = (
-            status == "ok"
-            and balance is not None
-            and balance_threshold is not None
-            and balance < balance_threshold
-        )
+        alert_mode = str(task.get("balance_alert_mode") or "first").strip().lower()
+        if alert_mode not in ("first", "daily", "always"):
+            alert_mode = "first"
+        prev_alert_level = str(previous.get("last_alert_level") or "")
+        prev_alert_date = str(previous.get("last_alert_date") or "")
+        low_balance = False
+        balance_alert = False
+        balance_recovered = False
+        new_alert_level = prev_alert_level
+        new_alert_date = prev_alert_date
+        if status == "ok" and balance is not None and balance_threshold is not None:
+            if balance < balance_threshold:
+                low_balance = True
+                new_alert_level = "low"
+                if alert_mode == "always":
+                    balance_alert = True
+                elif alert_mode == "daily":
+                    balance_alert = prev_alert_level != "low" or prev_alert_date != today
+                else:
+                    balance_alert = prev_alert_level != "low"
+                if balance_alert:
+                    new_alert_date = today
+            else:
+                new_alert_level = "ok"
+                if prev_alert_level == "low":
+                    balance_recovered = True
+                    new_alert_date = ""
 
         run_at = _run_at_iso(tz_name, now_dt)
         prev_ok_date = previous.get("last_ok_date", "")
@@ -400,6 +501,9 @@ async def _run_task_locked(
             "last_ok_date": today if status == "ok" else prev_ok_date,
             "last_run_at": run_at,
             "status": status,
+            "semantic_status": semantic_status,
+            "transport_ok": transport_ok,
+            "reply_received": reply_received,
             "reply": reply,
             "error": error,
         }
@@ -407,15 +511,23 @@ async def _run_task_locked(
             entry["last_balance"] = balance
         elif prev_balance is not None:
             entry["last_balance"] = prev_balance
+        if new_alert_level:
+            entry["last_alert_level"] = new_alert_level
+        if new_alert_date:
+            entry["last_alert_date"] = new_alert_date
         if status == "ok":
             entry["last_date"] = today
         tasks_state[task_id] = entry
         _persist_task_state(state, task_id, entry)
 
         if status == "ok":
-            log_line = f"[{_timestamp(tz_name)}] [{task_id}] 成功 {task_name}"
+            sem_tag = _SEMANTIC_LABELS.get(semantic_status, "成功")
+            log_line = f"[{_timestamp(tz_name)}] [{task_id}] {sem_tag} {task_name}"
             if low_balance and balance is not None and balance_threshold is not None:
-                log_line += f" [余额不足: {format_balance(balance)} < {format_balance(balance_threshold)}]"
+                suffix = "" if balance_alert else "(已抑制)"
+                log_line += f" [余额不足{suffix}: {format_balance(balance)} < {format_balance(balance_threshold)}]"
+            elif balance_recovered and balance is not None and balance_threshold is not None:
+                log_line += f" [余额已恢复: {format_balance(balance)} >= {format_balance(balance_threshold)}]"
             if reply:
                 compact_reply = " ".join(reply.splitlines()).strip()
                 log_line += f" | 回复: {compact_reply[:200]}"
@@ -429,7 +541,9 @@ async def _run_task_locked(
         notify_on = str(task.get("notify_on") or "all").strip().lower()
         if notify_on not in ("all", "fail", "none"):
             notify_on = "all"
-        should_notify = notify_on == "all" or (notify_on == "fail" and (status == "failed" or low_balance))
+        should_notify = notify_on == "all" or (
+            notify_on == "fail" and (status == "failed" or balance_alert or balance_recovered)
+        )
         if should_notify:
             try:
                 notify_payload = _build_notification(
@@ -438,9 +552,12 @@ async def _run_task_locked(
                     reply,
                     error,
                     run_at,
+                    semantic_status=semantic_status,
                     balance=balance,
                     balance_threshold=balance_threshold,
                     low_balance=low_balance,
+                    balance_alert=balance_alert,
+                    balance_recovered=balance_recovered,
                 )
                 title, body, _ = notify_payload
                 notify_cfg = cfg.get("notify") if isinstance(cfg.get("notify"), dict) else {}
@@ -485,11 +602,16 @@ async def _run_task_locked(
         "task_id": task_id,
         "name": task_name,
         "status": status,
+        "semantic_status": semantic_status,
+        "transport_ok": transport_ok,
+        "reply_received": reply_received,
         "reply": reply,
         "error": error,
         "balance": balance,
         "balance_threshold": balance_threshold,
         "low_balance": low_balance,
+        "balance_alert": balance_alert,
+        "balance_recovered": balance_recovered,
         "notifications": notifications,
     }
 

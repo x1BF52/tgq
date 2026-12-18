@@ -130,10 +130,17 @@ def print_run_results(results: list[dict]) -> None:
         status = res.get("status")
         name = res.get("name") or res.get("task_id") or ""
         if status == "ok":
-            ui.ok(f"{name}: 签到成功")
+            sem = str(res.get("semantic_status") or "success")
+            sem_label = runner._SEMANTIC_LABELS.get(sem, "成功")
+            ui.ok(f"{name}: 签到{sem_label}")
             if res.get("low_balance") and res.get("balance") is not None and res.get("balance_threshold") is not None:
+                suffix = "" if res.get("balance_alert", True) else "（本次已抑制重复通知）"
                 ui.warn(
-                    f"    ⚠️ 余额不足: 当前 {runner.format_balance(res['balance'])} < 阈值 {runner.format_balance(res['balance_threshold'])}"
+                    f"    ⚠️ 余额不足: 当前 {runner.format_balance(res['balance'])} < 阈值 {runner.format_balance(res['balance_threshold'])}{suffix}"
+                )
+            elif res.get("balance_recovered") and res.get("balance") is not None and res.get("balance_threshold") is not None:
+                ui.ok(
+                    f"    ✅ 余额已恢复: 当前 {runner.format_balance(res['balance'])} >= 阈值 {runner.format_balance(res['balance_threshold'])}"
                 )
             if res.get("reply"):
                 print(f"    回复: {res.get('reply')}")
@@ -509,12 +516,16 @@ def _ask_notify_on(default: str = "all") -> str:
 def _ask_balance_alert(
     cur_threshold: float | None = None,
     cur_regex: str = "",
-) -> tuple[float | None, str]:
+    cur_mode: str = "first",
+) -> tuple[float | None, str, str]:
     default_str = runner.format_balance(cur_threshold) if cur_threshold is not None else ""
+    mode = str(cur_mode or "first").strip().lower()
+    if mode not in ("first", "daily", "always"):
+        mode = "first"
     while True:
         raw = ui.ask("余额低于多少时报警（如 1.0，输入 off 关闭）", default_str).strip()
         if raw == "" or raw.lower() in ("off", "none", "无"):
-            return None, str(cur_regex or "")
+            return None, str(cur_regex or ""), mode
         try:
             threshold = float(raw)
         except ValueError:
@@ -527,7 +538,8 @@ def _ask_balance_alert(
     while True:
         regex = ui.ask("自定义余额正则（留空用默认，已支持「余额：$3.22」）", str(cur_regex or "")).strip()
         if regex.lower() in ("off", "none", "default"):
-            return threshold, ""
+            regex = ""
+            break
         if regex:
             if len(regex) > runner.MAX_BALANCE_REGEX_LEN:
                 ui.warn(f"正则表达式过长（最多 {runner.MAX_BALANCE_REGEX_LEN} 字符）")
@@ -537,7 +549,12 @@ def _ask_balance_alert(
             except re.error as exc:
                 ui.warn(f"正则表达式无效: {exc}")
                 continue
-        return threshold, regex
+        break
+    while True:
+        m_raw = ui.ask("报警频率（first 首次跌破 / daily 每日一次 / always 每次）", mode).strip().lower()
+        if m_raw in ("first", "daily", "always"):
+            return threshold, regex, m_raw
+        ui.warn("请输入 first、daily 或 always")
 
 
 def _pick_group_target(cfg: dict) -> tuple[object, str] | None:
@@ -597,6 +614,7 @@ def _task_add(cfg: dict) -> None:
     notify_on = "all"
     balance_threshold: float | None = None
     balance_regex = ""
+    balance_alert_mode = "first"
     if ui.confirm("是否修改高级项（默认: 延迟 0~1800s / 等回复 15s / 重试 1 次 / 全部通知 / 无余额报警）？", False):
         delay_min = ui.ask_int("最小随机延迟秒数", delay_min, 0)
         delay_max = ui.ask_int("最大随机延迟秒数", max(delay_min, delay_max), delay_min)
@@ -605,7 +623,9 @@ def _task_add(cfg: dict) -> None:
         retries = ui.ask_int("失败重试次数", retries, 0)
         retry_delay = ui.ask_int("重试间隔秒数", retry_delay, 1)
         notify_on = _ask_notify_on(notify_on)
-        balance_threshold, balance_regex = _ask_balance_alert(balance_threshold, balance_regex)
+        balance_threshold, balance_regex, balance_alert_mode = _ask_balance_alert(
+            balance_threshold, balance_regex, balance_alert_mode
+        )
     task_id = generate_task_id(existing_ids)
     task = make_task(
         task_id=task_id,
@@ -624,6 +644,7 @@ def _task_add(cfg: dict) -> None:
         notify_on=notify_on,
         balance_threshold=balance_threshold,
         balance_regex=balance_regex,
+        balance_alert_mode=balance_alert_mode,
     )
     tasks.append(task)
     save_config(cfg)
@@ -656,7 +677,8 @@ def _task_edit(cfg: dict) -> None:
         print(f" 6. 等待回复   : {task.get('wait_reply', 15)} 秒（限定回复者: {task.get('reply_from') or '不限'}）")
         print(f" 7. 重试设置   : {task.get('retries', 1)} 次，间隔 {task.get('retry_delay', 120)} 秒")
         bal_th = task.get("balance_threshold")
-        bal_label = f"< {runner.format_balance(bal_th)}" if bal_th is not None else "未开启"
+        bal_mode = str(task.get("balance_alert_mode") or "first")
+        bal_label = f"< {runner.format_balance(bal_th)} ({bal_mode})" if bal_th is not None else "未开启"
         print(f" 8. 通知策略   : {task.get('notify_on') or 'all'}")
         print(f" 9. 余额报警   : {bal_label}")
         print(" 0. 完成返回")
@@ -700,9 +722,14 @@ def _task_edit(cfg: dict) -> None:
         elif choice == "8":
             task["notify_on"] = _ask_notify_on(str(task.get("notify_on") or "all"))
         elif choice == "9":
-            th, rx = _ask_balance_alert(task.get("balance_threshold"), str(task.get("balance_regex") or ""))
+            th, rx, mode = _ask_balance_alert(
+                task.get("balance_threshold"),
+                str(task.get("balance_regex") or ""),
+                str(task.get("balance_alert_mode") or "first"),
+            )
             task["balance_threshold"] = th
             task["balance_regex"] = rx
+            task["balance_alert_mode"] = mode
         else:
             ui.warn("无效选项")
             continue

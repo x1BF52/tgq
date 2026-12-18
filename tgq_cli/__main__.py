@@ -90,17 +90,27 @@ def cmd_logout(args) -> int:
 
 def cmd_status(args) -> int:
     cfg = load_config()
+    as_json = bool(getattr(args, "json", False))
     try:
         logged_in, display = asyncio.run(tg_client.get_login_status(cfg))
     except Exception as exc:
-        ui.err(f"检查状态失败: {exc}")
+        if as_json:
+            print(json.dumps({"ok": False, "logged_in": False, "error": str(exc)}, ensure_ascii=False))
+        else:
+            ui.err(f"检查状态失败: {exc}")
         return 1
     if logged_in:
         cfg.setdefault("telegram", {})["user_info"] = display
         save_config(cfg)
-        ui.ok(f"在线: {display}")
+        if as_json:
+            print(json.dumps({"ok": True, "logged_in": True, "user": display}, ensure_ascii=False))
+        else:
+            ui.ok(f"在线: {display}")
         return 0
-    ui.warn(f"未登录: {display}")
+    if as_json:
+        print(json.dumps({"ok": False, "logged_in": False, "detail": display}, ensure_ascii=False))
+    else:
+        ui.warn(f"未登录: {display}")
     return 1
 
 
@@ -123,6 +133,17 @@ def cmd_groups(args) -> int:
 
 def cmd_ls(args) -> int:
     cfg = load_config()
+    if getattr(args, "json", False):
+        state = load_state()
+        tasks = cfg.get("tasks") if isinstance(cfg.get("tasks"), list) else []
+        tasks_state = state.get("tasks") if isinstance(state.get("tasks"), dict) else {}
+        payload = [
+            {"task": t, "state": tasks_state.get(str(t.get("id") or ""), {})}
+            for t in tasks
+            if isinstance(t, dict)
+        ]
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        return 0
     from .menu import print_tasks
 
     print_tasks(cfg)
@@ -176,6 +197,11 @@ def cmd_add(args) -> int:
         notify_on=notify_on,
         balance_threshold=args.balance_threshold,
         balance_regex=args.balance_regex or "",
+        balance_alert_mode=args.balance_alert_mode or "first",
+        success_regex=args.success_regex or "",
+        duplicate_regex=args.duplicate_regex or "",
+        failure_regex=args.failure_regex or "",
+        unknown_as_ok=not bool(args.strict_reply),
     )
     tasks.append(task)
     save_config(cfg)
@@ -245,6 +271,7 @@ def cmd_run(args) -> int:
     from . import runner
     from .menu import print_run_results
 
+    as_json = bool(getattr(args, "json", False))
     try:
         results = asyncio.run(
             runner.run_tasks(
@@ -256,10 +283,35 @@ def cmd_run(args) -> int:
             )
         )
     except Exception as exc:
-        ui.err(f"执行失败: {exc}")
+        if as_json:
+            print(json.dumps({"ok": False, "error": str(exc), "results": []}, ensure_ascii=False))
+        else:
+            ui.err(f"执行失败: {exc}")
         return 1
-    print_run_results(results)
-    return 0 if all(res.get("status") in ("ok", "skipped") for res in results) else 1
+    has_task_fail = any(res.get("status") not in ("ok", "skipped") for res in results)
+    has_notify_fail = any(
+        isinstance(n, dict) and not n.get("ok")
+        for res in results
+        for n in (res.get("notifications") or [])
+    )
+    if as_json:
+        print(
+            json.dumps(
+                {
+                    "ok": not has_task_fail and not has_notify_fail,
+                    "results": results,
+                },
+                indent=2,
+                ensure_ascii=False,
+            )
+        )
+    else:
+        print_run_results(results)
+    if has_task_fail:
+        return 1
+    if has_notify_fail:
+        return 2
+    return 0
 
 
 def cmd_notify_test(args) -> int:
@@ -350,15 +402,34 @@ def cmd_cron(args) -> int:
         ui.ok("已清除全部 tgq 定时任务")
         return 0
     if action == "show":
-        print(f"配置时区: {cfg.get('timezone') or 'Asia/Shanghai'}")
-        print(f"系统时区: {scheduler.system_tz_label()}")
-        ui.warn("crontab 不写 CRON_TZ；Alpine BusyBox crond 使用系统时区。")
+        as_json = bool(getattr(args, "json", False))
         try:
             block = scheduler.get_current_block()
             synced = scheduler.is_synced(cfg)
         except Exception as exc:
-            ui.err(f"读取 crontab 失败: {exc}")
+            if as_json:
+                print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+            else:
+                ui.err(f"读取 crontab 失败: {exc}")
             return 1
+        if as_json:
+            print(
+                json.dumps(
+                    {
+                        "ok": True,
+                        "timezone": cfg.get("timezone") or "Asia/Shanghai",
+                        "system_timezone": scheduler.system_tz_label(),
+                        "synced": synced,
+                        "lines": block,
+                    },
+                    indent=2,
+                    ensure_ascii=False,
+                )
+            )
+            return 0
+        print(f"配置时区: {cfg.get('timezone') or 'Asia/Shanghai'}")
+        print(f"系统时区: {scheduler.system_tz_label()}")
+        ui.warn("crontab 不写 CRON_TZ；Alpine BusyBox crond 使用系统时区。")
         print(f"同步状态: {'已同步' if synced else '未同步'}")
         if block:
             print(scheduler.BLOCK_START)
@@ -402,6 +473,50 @@ def cmd_config(args) -> int:
         ui.ok(f"时区已设置为 {cfg['timezone']}")
     print(json.dumps(redact_config(cfg), indent=2, ensure_ascii=False))
     return 0
+
+
+def cmd_doctor(args) -> int:
+    from .doctor import run_doctor
+
+    report = run_doctor(online=bool(getattr(args, "online", False)))
+    if getattr(args, "json", False):
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+    else:
+        print(ui.cyan(ui.bold(f"tgq doctor (v{report['version']})")))
+        ui.hr()
+        for item in report["checks"]:
+            st = item["status"]
+            label = f"{item['name']}: {item['detail']}"
+            if st == "ok":
+                ui.ok(label)
+            elif st == "warn":
+                ui.warn(label)
+            else:
+                ui.err(label)
+    return 0 if report["ok"] else 1
+
+
+def cmd_balance_test(args) -> int:
+    from . import runner
+
+    text = str(args.text or "")
+    regex = str(args.regex or "")
+    value = runner.extract_balance(text, regex)
+    semantic = runner.classify_reply(text)
+    payload = {
+        "matched": value is not None,
+        "balance": value,
+        "formatted": runner.format_balance(value) if value is not None else None,
+        "semantic_status": semantic,
+    }
+    if getattr(args, "json", False):
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+    else:
+        if value is not None:
+            ui.ok(f"提取成功: {payload['formatted']} | 语义判定: {semantic}")
+        else:
+            ui.warn(f"未提取到余额 | 语义判定: {semantic}")
+    return 0 if value is not None else 1
 
 
 def cmd_update(args) -> int:
@@ -449,6 +564,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_logout.set_defaults(func=cmd_logout)
 
     p_status = subparsers.add_parser("status", help="检查 Telegram 在线状态")
+    p_status.add_argument("--json", action="store_true", help="以 JSON 输出")
     p_status.set_defaults(func=cmd_status)
 
     p_groups = subparsers.add_parser("groups", help="查看群组列表")
@@ -456,6 +572,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_groups.set_defaults(func=cmd_groups)
 
     p_ls = subparsers.add_parser("ls", help="列出签到任务")
+    p_ls.add_argument("--json", action="store_true", help="以 JSON 输出")
     p_ls.set_defaults(func=cmd_ls)
 
     p_add = subparsers.add_parser("add", help="添加签到任务")
@@ -474,6 +591,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_add.add_argument("--notify-on", default="all")
     p_add.add_argument("--balance-threshold", type=float, default=None, help="余额低于该阈值时报警")
     p_add.add_argument("--balance-regex", default="", help="自定义余额提取正则（留空用默认）")
+    p_add.add_argument(
+        "--balance-alert-mode",
+        choices=("first", "daily", "always"),
+        default="first",
+        help="余额报警频率（默认 first：首次跌破，恢复时自动通知）",
+    )
+    p_add.add_argument("--success-regex", default="", help="自定义成功回复正则")
+    p_add.add_argument("--duplicate-regex", default="", help="自定义重复签到回复正则")
+    p_add.add_argument("--failure-regex", default="", help="自定义失败回复正则")
+    p_add.add_argument("--strict-reply", action="store_true", help="无法判定回复语义或超时时视为失败")
     p_add.add_argument("--disabled", action="store_true")
     p_add.add_argument("--sync", action="store_true")
     p_add.set_defaults(func=cmd_add)
@@ -494,6 +621,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("targets", nargs="*", help="任务序号 / ID / 名称，或 all")
     p_run.add_argument("--force", action="store_true", help="忽略今日已签到记录")
     p_run.add_argument("--no-delay", action="store_true", help="跳过随机延迟")
+    p_run.add_argument("--json", action="store_true", help="以 JSON 输出")
     p_run.set_defaults(func=cmd_run)
 
     p_notify = subparsers.add_parser("notify", help="推送测试与 QQ 绑定")
@@ -513,6 +641,8 @@ def build_parser() -> argparse.ArgumentParser:
     cron_sub = p_cron.add_subparsers(dest="cron_cmd", required=True)
     for action in ("sync", "rm", "show"):
         p_action = cron_sub.add_parser(action, help=f"cron {action}")
+        if action == "show":
+            p_action.add_argument("--json", action="store_true", help="以 JSON 输出")
         p_action.set_defaults(func=cmd_cron)
 
     p_log = subparsers.add_parser("log", help="查看最近日志")
@@ -521,7 +651,19 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_config = subparsers.add_parser("config", help="查看脱敏配置")
     p_config.add_argument("--timezone", default=None, help="设置时区")
+    p_config.add_argument("--json", action="store_true", help="以 JSON 输出（默认即为 JSON）")
     p_config.set_defaults(func=cmd_config)
+
+    p_doctor = subparsers.add_parser("doctor", help="检查环境、配置、权限与定时任务健康状态")
+    p_doctor.add_argument("--online", action="store_true", help="联网检查 Telegram 登录态")
+    p_doctor.add_argument("--json", action="store_true", help="以 JSON 输出")
+    p_doctor.set_defaults(func=cmd_doctor)
+
+    p_btest = subparsers.add_parser("balance-test", help="测试余额提取与回复语义判定")
+    p_btest.add_argument("--text", required=True, help="模拟的机器人回复文本")
+    p_btest.add_argument("--regex", default="", help="自定义余额正则（留空用默认）")
+    p_btest.add_argument("--json", action="store_true", help="以 JSON 输出")
+    p_btest.set_defaults(func=cmd_balance_test)
 
     p_update = subparsers.add_parser("update", help="更新 tgq")
     p_update.set_defaults(func=cmd_update)
@@ -537,6 +679,9 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     if not getattr(args, "command", None):
+        if not sys.stdin.isatty():
+            parser.print_help(sys.stderr)
+            return 2
         try:
             from . import menu
 

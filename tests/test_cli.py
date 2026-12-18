@@ -57,6 +57,66 @@ class CliAndUiTests(unittest.TestCase):
                 self.assertIn(str(install_dir), uni_cmd)
                 self.assertIn("--yes", uni_cmd)
 
+    def test_doctor_balance_test_ls_run_json_and_nontty(self):
+        import json
+
+        with tempfile.TemporaryDirectory() as tmp:
+            os.chmod(tmp, 0o700)
+            with mock.patch.dict(os.environ, {"TGQ_HOME": tmp, "TZ": "Asia/Shanghai"}):
+                parser = cli.build_parser()
+                # balance-test --json
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = cli.cmd_balance_test(
+                        parser.parse_args(["balance-test", "--text", "签到成功！余额：$3.22", "--json"])
+                    )
+                self.assertEqual(rc, 0)
+                data = json.loads(buf.getvalue())
+                self.assertAlmostEqual(data["balance"], 3.22)
+                self.assertEqual(data["semantic_status"], "success")
+
+                # ls --json
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = cli.cmd_ls(parser.parse_args(["ls", "--json"]))
+                self.assertEqual(rc, 0)
+                self.assertEqual(json.loads(buf.getvalue()), [])
+
+                # doctor --json detects corrupt config.json
+                (Path(tmp) / "config.json").write_text("{corrupt", encoding="utf-8")
+                buf = io.StringIO()
+                with redirect_stdout(buf), redirect_stderr(io.StringIO()):
+                    rc = cli.cmd_doctor(parser.parse_args(["doctor", "--json"]))
+                self.assertEqual(rc, 1)
+                doc = json.loads(buf.getvalue())
+                self.assertFalse(doc["ok"])
+                cfg_check = next(c for c in doc["checks"] if c["name"] == "config")
+                self.assertEqual(cfg_check["status"], "fail")
+
+                # run exit codes: 2 on notify failure, 1 on task failure
+                async def fake_run_notify_fail(*a, **kw):
+                    return [{"task_id": "t1", "status": "ok", "notifications": [{"channel": "qqbot", "ok": False}]}]
+
+                async def fake_run_task_fail(*a, **kw):
+                    return [{"task_id": "t1", "status": "failed", "notifications": []}]
+
+                (Path(tmp) / "config.json").unlink()
+                with mock.patch("tgq_cli.runner.run_tasks", side_effect=fake_run_notify_fail):
+                    buf = io.StringIO()
+                    with redirect_stdout(buf):
+                        self.assertEqual(cli.cmd_run(parser.parse_args(["run", "--json"])), 2)
+                    self.assertFalse(json.loads(buf.getvalue())["ok"])
+                with mock.patch("tgq_cli.runner.run_tasks", side_effect=fake_run_task_fail):
+                    buf = io.StringIO()
+                    with redirect_stdout(buf):
+                        self.assertEqual(cli.cmd_run(parser.parse_args(["run", "--json"])), 1)
+
+        # non-TTY main([]) returns 2 and prints help to stderr
+        err = io.StringIO()
+        with mock.patch("sys.stdin.isatty", return_value=False), redirect_stderr(err):
+            self.assertEqual(cli.main([]), 2)
+        self.assertIn("usage:", err.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

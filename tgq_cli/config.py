@@ -332,6 +332,11 @@ def make_task(
     notify_on: str = "all",
     balance_threshold: float | None = None,
     balance_regex: str = "",
+    balance_alert_mode: str = "first",
+    success_regex: str = "",
+    duplicate_regex: str = "",
+    failure_regex: str = "",
+    unknown_as_ok: bool = True,
     **kwargs: object,
 ) -> dict:
     if task_id is None:
@@ -348,6 +353,9 @@ def make_task(
     notify = str(notify_on or "all").strip().lower()
     if notify not in ("all", "fail", "none"):
         notify = "all"
+    alert_mode = str(balance_alert_mode or "first").strip().lower()
+    if alert_mode not in ("first", "daily", "always"):
+        alert_mode = "first"
     return {
         "id": task_id,
         "name": str(name),
@@ -365,6 +373,11 @@ def make_task(
         "notify_on": notify,
         "balance_threshold": _as_optional_float(balance_threshold),
         "balance_regex": str(balance_regex or "").strip(),
+        "balance_alert_mode": alert_mode,
+        "success_regex": str(success_regex or "").strip(),
+        "duplicate_regex": str(duplicate_regex or "").strip(),
+        "failure_regex": str(failure_regex or "").strip(),
+        "unknown_as_ok": bool(unknown_as_ok),
     }
 
 

@@ -69,23 +69,25 @@ bash install.sh --uninstall
 | `tgq -v` | 查看版本 |
 | `tgq login` | 配置并登录 Telegram |
 | `tgq logout` | 退出登录并删除本地会话 |
-| `tgq status` | 检查在线状态 |
+| `tgq status` | 检查在线状态（支持 `--json`） |
 | `tgq groups` | 查看群组 / 超级群列表 |
-| `tgq ls` | 列出任务 |
-| `tgq add --name 每日签到 --chat -1001234567890 --command /checkin@HyVPS_Bot` | 添加任务（可加 `--sync` 立即同步 cron） |
+| `tgq ls` | 列出任务（支持 `--json`） |
+| `tgq add --name 每日签到 --chat -1001234567890 --command /checkin@HyVPS_Bot` | 添加任务（可加 `--sync`、`--balance-threshold`、`--balance-alert-mode first\|daily\|always`、`--strict-reply`） |
 | `tgq rm <序号/ID/名称>` | 删除任务 |
 | `tgq enable <序号/ID/名称>` / `tgq disable <...>` | 启用 / 停用任务 |
-| `tgq run <序号/ID/名称>` / `tgq run all` | 立即执行（`--force` 忽略今日记录，`--no-delay` 跳过随机延迟） |
+| `tgq run <序号/ID/名称>` / `tgq run all` | 立即执行（`--force` / `--no-delay` / `--json`；退出码：`0` 成功、`1` 签到失败、`2` 通知失败） |
 | `tgq notify test [all\|tg_saved\|tg\|qqbot\|webhook]` | 发送测试推送 |
 | `tgq notify qq-bind` | 链接绑定 QQ 官方机器人 |
-| `tgq cron sync` / `tgq cron rm` / `tgq cron show` | 同步 / 清除 / 查看 crontab |
+| `tgq cron sync` / `tgq cron rm` / `tgq cron show` | 同步 / 清除 / 查看 crontab（`show` 支持 `--json`） |
 | `tgq log --lines 50` | 查看日志尾部 |
 | `tgq config` | 打印脱敏配置（`--timezone Asia/Shanghai` 可修改时区） |
+| `tgq doctor` | 一键体检：Python、依赖、权限、配置、状态、代理、时区、crontab 与推送（`--online` / `--json`） |
+| `tgq balance-test --text "回复文本"` | 测试余额提取正则与回复语义判定（`success`/`duplicate`/`failure`/`unknown`） |
 | `tgq update` / `tgq uninstall` | 更新 / 卸载 |
 
 ## 代理分流说明
 
-- 代理配置**只用于 Telegram（Telethon）连接**，支持 `socks5` 和 `http`。
+- 代理配置**只用于 Telegram（Telethon）连接**，支持 `socks5`、`socks4` 和 `http`。
 - QQ 官方机器人（token、消息接口）与 Webhook 推送**强制直连**，通过 `urllib.request.ProxyHandler({})` 忽略环境变量中的代理，避免把通知误送进代理。
 - 所有通知请求禁用重定向，超时 10 秒。
 
