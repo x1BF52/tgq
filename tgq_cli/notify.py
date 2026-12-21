@@ -9,6 +9,10 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from . import __version__
+
+DEFAULT_USER_AGENT = f"tgq/{__version__}"
+
 QQ_TOKEN_URL = "https://api.bot.qq.com/app/getAppAccessToken"
 QQ_TOKEN_HOSTS = {"api.bot.qq.com", "bots.qq.com"}
 QQ_API_BASE = "https://api.bot.qq.com"
@@ -175,9 +179,16 @@ def _post_json_raw(
     timeout: int = QQ_TIMEOUT,
 ) -> dict:
     data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    req_headers = {"Content-Type": "application/json", "Accept": "application/json"}
+    req_headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "User-Agent": DEFAULT_USER_AGENT,
+    }
     if headers:
-        req_headers.update(headers)
+        for key, value in headers.items():
+            if key.lower() == "user-agent":
+                req_headers.pop("User-Agent", None)
+            req_headers[key] = value
     req = urllib.request.Request(url, data=data, headers=req_headers, method="POST")
     res = _http_request(req, opener=opener, timeout=timeout, allow_redirect=False)
     status = res.get("status")
@@ -540,6 +551,8 @@ def send_webhook(
             headers[str(key)] = str(value)
     if not any(key.lower() == "content-type" for key in headers):
         headers["Content-Type"] = "application/json"
+    if not any(key.lower() == "user-agent" for key in headers):
+        headers["User-Agent"] = DEFAULT_USER_AGENT
 
     payload = {"title": title, "body": body, "event": event}
     data = json.dumps(payload, ensure_ascii=False).encode("utf-8")

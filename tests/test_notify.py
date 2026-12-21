@@ -410,10 +410,24 @@ class NotifyTests(unittest.TestCase):
         headers = request_headers(opener.requests[0])
         self.assertEqual(headers.get("x-custom"), "abc")
         self.assertEqual(headers.get("content-type"), "text/plain")
+        self.assertEqual(headers.get("user-agent"), notify.DEFAULT_USER_AGENT)
         self.assertEqual(
             request_json(opener.requests[0]),
             {"title": "T", "body": "B", "event": {"k": "v"}},
         )
+
+    def test_webhook_custom_user_agent_preserved(self):
+        opener = FakeOpener(
+            [FakeResponse("OK", status=200, headers={"Content-Type": "text/plain"})]
+        )
+        cfg = {
+            "url": "https://hook.example/cb",
+            "headers": {"user-agent": "MyCustomUA/1.0"},
+        }
+        res = notify.send_webhook(cfg, "T", "B", {}, opener=opener)
+        self.assertTrue(res["ok"])
+        headers = request_headers(opener.requests[0])
+        self.assertEqual(headers.get("user-agent"), "MyCustomUA/1.0")
 
     def test_webhook_invalid_protocol_rejected(self):
         opener = FakeOpener()
