@@ -91,6 +91,63 @@ class TgClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(res["reply"], "签到成功 余额：$3.22")
         self.assertEqual(handlers, [])
 
+    async def test_send_checkin_reply_from_ignores_bot_reply_to_other_user(self):
+        handlers = []
+
+        class FakeClient:
+            async def get_input_entity(self, target):
+                return target
+
+            def add_event_handler(self, fn, event_filter):
+                handlers.append(fn)
+
+            def remove_event_handler(self, fn):
+                if fn in handlers:
+                    handlers.remove(fn)
+
+            async def send_message(self, entity, text):
+                return SimpleNamespace(id=100)
+
+        fake_telethon = ModuleType("telethon")
+        fake_events = ModuleType("telethon.events")
+        fake_events.NewMessage = lambda **kw: kw
+        fake_telethon.events = fake_events
+
+        client = FakeClient()
+        task = {"chat_id": -100123, "command": "/checkin@HyVPS_Bot", "wait_reply": 2, "reply_from": "HyVPS_Bot"}
+
+        async def emit():
+            import asyncio
+            while not handlers:
+                await asyncio.sleep(0.01)
+            await asyncio.sleep(0.02)
+            # Bot replying to ANOTHER user's message (id 99) must be ignored!
+            other_reply = SimpleNamespace(
+                id=101,
+                reply_to_msg_id=99,
+                raw_text="签到成功 余额：$0.01（别人）",
+                sender=SimpleNamespace(username="HyVPS_Bot", id=42, bot=True),
+            )
+            await handlers[0](other_reply)
+            # Bot replying to our message (id 100) should match
+            our_reply = SimpleNamespace(
+                id=102,
+                reply_to_msg_id=100,
+                raw_text="签到成功 余额：$5.00（本人）",
+                sender=SimpleNamespace(username="HyVPS_Bot", id=42, bot=True),
+            )
+            await handlers[0](our_reply)
+
+        with mock.patch.dict(sys.modules, {"telethon": fake_telethon, "telethon.events": fake_events}):
+            import asyncio
+            emitter = asyncio.create_task(emit())
+            res = await tg_client.send_checkin(client, task)
+            await emitter
+
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["reply"], "签到成功 余额：$5.00（本人）")
+        self.assertEqual(handlers, [])
+
     def test_build_proxy_arg_rejects_unknown_scheme_and_invalid_port(self):
         fake_socks = ModuleType("python_socks")
         fake_socks.ProxyType = SimpleNamespace(SOCKS5="s5", SOCKS4="s4", HTTP="http")

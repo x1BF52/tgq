@@ -7,9 +7,9 @@
 ## 特性
 
 - 单文件配置 `config.json` + 状态 `state.json`，默认权限 `0600`，数据目录 `0700`
-- 支持多任务、任务 ID / 序号 / 名称操作、每日幂等防重复签到
-- 随机延迟、FloodWait 短等待重试、失败重试
-- 仅 Telegram 走代理（SOCKS5 / HTTP），QQ 官方机器人与 Webhook 强制直连，不受 `HTTP_PROXY` / `HTTPS_PROXY` 影响
+- 支持多任务、任务 ID / 序号 / 名称操作、每日幂等防重复签到（crontab 使用严格 `--scheduled-id` 精确匹配启用任务）
+- 随机延迟、FloodWait 短等待重试、发送阶段失败重试（可选 `--strict-reply` 将未知/无回复判失败）
+- 仅 Telegram 走代理（SOCKS5 / SOCKS4 / HTTP），QQ 官方机器人与 Webhook 强制直连，不受 `HTTP_PROXY` / `HTTPS_PROXY` 影响
 - QQ 官方机器人支持手动填写 AppID/AppSecret 或手机 QQ 链接一键绑定（需可选安装 `cryptography`）
 - 自动同步 crontab（带标记块，不破坏你已有的其他定时任务）
 - 兼容 Python 3.10 ~ 3.14
@@ -75,7 +75,7 @@ bash install.sh --uninstall
 | `tgq add --name 每日签到 --chat -1001234567890 --command /checkin@HyVPS_Bot` | 添加任务（可加 `--sync`、`--balance-threshold`、`--balance-alert-mode first\|daily\|always`、`--strict-reply`） |
 | `tgq rm <序号/ID/名称>` | 删除任务 |
 | `tgq enable <序号/ID/名称>` / `tgq disable <...>` | 启用 / 停用任务 |
-| `tgq run <序号/ID/名称>` / `tgq run all` | 立即执行（`--force` / `--no-delay` / `--json`；退出码：`0` 成功、`1` 签到失败、`2` 通知失败） |
+| `tgq run <序号/ID/名称>` / `tgq run all` | 立即执行（`--force` 忽略当日已签并跳过随机延迟 / `--no-delay` / `--json`；退出码：`0` 成功、`1` 签到失败、`2` 通知失败） |
 | `tgq notify test [all\|tg_saved\|tg\|qqbot\|webhook]` | 发送测试推送 |
 | `tgq notify qq-bind` | 链接绑定 QQ 官方机器人 |
 | `tgq cron sync` / `tgq cron rm` / `tgq cron show` | 同步 / 清除 / 查看 crontab（`show` 支持 `--json`） |
@@ -89,13 +89,13 @@ bash install.sh --uninstall
 
 - 代理配置**只用于 Telegram（Telethon）连接**，支持 `socks5`、`socks4` 和 `http`。
 - QQ 官方机器人（token、消息接口）与 Webhook 推送**强制直连**，通过 `urllib.request.ProxyHandler({})` 忽略环境变量中的代理，避免把通知误送进代理。
-- 所有通知请求禁用重定向，超时 10 秒。
+- 所有通知请求禁用重定向，单次底层 HTTP 请求超时 10 秒，响应体读取上限 64 KiB。
 
 ## QQ 官方机器人配置
 
 ### 方式一：链接一键绑定（推荐）
 
-1. 执行 `tgq notify qq-bind`，或在菜单「5. 推送设置 → 2. QQ 官方机器人 → 6. 链接一键绑定」
+1. 执行 `tgq notify qq-bind`，或在菜单「5. 推送设置 → 2. QQ 官方机器人 → 2. 链接一键绑定」
 2. 终端会打印可点击的绑定 URL，用手机 QQ 打开并完成绑定
 3. 工具轮询绑定结果，使用 AES-256-GCM 解密返回的 AppSecret，自动写入 `app_id` / `app_secret` 并启用（`c2c` 场景下会自动更新为返回的 `user_openid`；更换机器人时自动清理旧 `target`）
 
@@ -108,8 +108,8 @@ bash install.sh --uninstall
 - `AppID`、`AppSecret`
 - `Scene`：`c2c`（单聊）/ `group`（群聊）/ `channel`（频道子频道）/ `dms`（频道私信）
 - `Target`：用户 openid / 群 openid / 子频道 ID / 频道 ID
-- `Markdown`（默认开启，失败时按规则降级纯文本）、`URL 清洗`（防止 QQ 拦截未备案链接）、`Sandbox`
-- 高级项：自定义 API Server / Token URL（Token URL 主机仅允许 `api.bot.qq.com`、`bots.qq.com`，且必须为 HTTPS）
+- `Markdown`（默认开启，失败时按规则降级纯文本）、`URL 清洗`（用于 v2 纯文本消息，防止 QQ 拦截未备案链接）、`Sandbox`
+- 高级项：自定义 API Server / Token URL（Token URL 主机仅允许 `api.bot.qq.com`、`bots.qq.com`，且均须为无查询串的 HTTPS URL；注意自定义 API Server 会收到机器人 Access Token）
 
 ### IP 白名单提示
 
@@ -139,4 +139,4 @@ echo "Asia/Shanghai" > /etc/timezone
   - `# >>> tgq >>>`
   - `# <<< tgq <<<`
   只替换该标记块内的内容，保留其他用户 crontab 行
-- 卸载时可选择保留数据目录；若数据目录位于安装目录内部，会先迁移到 `~/.config/tgq` 再删除安装目录
+- 卸载默认只删除由 tgq 管理的程序文件并保留 `<安装目录>/data`（若安装目录内无其他文件会顺带移除空目录）；拒绝卸载 Git 源码仓库或无安装标记的非托管目录

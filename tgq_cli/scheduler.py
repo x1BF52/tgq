@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 import os
+import re
 import shlex
 import shutil
 import subprocess
 import time
 from pathlib import Path
 
-from .config import ensure_data_dir, get_data_dir, get_install_dir, validate_task_id
+from .config import ensure_data_dir, file_lock, get_data_dir, get_install_dir, validate_task_id
+
+_ASCII_INT_RE = re.compile(r"[0-9]{1,4}")
 
 BLOCK_START = "# >>> tgq >>>"
 BLOCK_END = "# <<< tgq <<<"
@@ -29,7 +32,7 @@ _CRON_FIELDS = (
 
 
 def _parse_cron_atom(atom: str, lo: int, hi: int, names: dict[str, int] | None) -> int | None:
-    if atom.isdigit():
+    if _ASCII_INT_RE.fullmatch(atom):
         val = int(atom)
         return val if lo <= val <= hi else None
     if names is not None:
@@ -45,7 +48,7 @@ def _valid_cron_field(field: str, lo: int, hi: int, names: dict[str, int] | None
             return False
         if "/" in item:
             parts = item.split("/")
-            if len(parts) != 2 or not parts[1].isdigit() or int(parts[1]) <= 0:
+            if len(parts) != 2 or not _ASCII_INT_RE.fullmatch(parts[1]) or int(parts[1]) <= 0:
                 return False
             base = parts[0]
         else:
@@ -69,17 +72,28 @@ def _valid_cron_field(field: str, lo: int, hi: int, names: dict[str, int] | None
 def validate_cron(expr: str) -> bool:
     if not isinstance(expr, str):
         return False
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in expr):
+        return False
     parts = expr.strip().split()
     if len(parts) != 5:
         return False
     return all(_valid_cron_field(part, lo, hi, names) for part, (lo, hi, names) in zip(parts, _CRON_FIELDS))
 
 
+def normalize_cron(expr: str) -> str:
+    if not validate_cron(expr):
+        raise ValueError(f"无效的 cron 表达式: {expr!r}")
+    return " ".join(expr.strip().split())
+
+
 def find_tgq_bin() -> str:
+    local_bin = (get_install_dir() / "tgq").resolve()
+    if local_bin.is_file() and os.access(local_bin, os.X_OK):
+        return str(local_bin)
     found = shutil.which("tgq")
     if found:
-        return found
-    return str(get_install_dir() / "tgq")
+        return str(Path(found).resolve())
+    return str(local_bin)
 
 
 def build_cron_lines(
@@ -88,10 +102,11 @@ def build_cron_lines(
     tgq_bin: str | None = None,
     data_dir: Path | None = None,
 ) -> list[str]:
-    target_data_dir = Path(data_dir) if data_dir is not None else get_data_dir()
+    raw_data_dir = Path(data_dir) if data_dir is not None else get_data_dir()
     binary = tgq_bin if tgq_bin is not None else find_tgq_bin()
-    if any(ch in str(target_data_dir) or ch in str(binary) for ch in ("\n", "\r")):
+    if any(ch in str(raw_data_dir) or ch in str(binary) for ch in ("\n", "\r")):
         raise ValueError("TGQ_HOME 或 tgq 路径不能包含换行符")
+    target_data_dir = raw_data_dir.expanduser().resolve(strict=False)
     tasks = cfg.get("tasks") if isinstance(cfg, dict) else None
     if not isinstance(tasks, list):
         return []
@@ -102,13 +117,14 @@ def build_cron_lines(
         if not task.get("enabled", False):
             continue
         task_id = str(task.get("id") or "")
-        cron = str(task.get("cron") or "").strip()
-        if not validate_task_id(task_id) or not validate_cron(cron):
+        raw_cron = str(task.get("cron") or "")
+        if not validate_task_id(task_id) or not validate_cron(raw_cron):
             continue
+        cron = normalize_cron(raw_cron)
         cron_log = target_data_dir / "logs" / "cron.log"
         cmd = (
-            f"TGQ_HOME={shlex.quote(str(target_data_dir))} "
-            f"{shlex.quote(binary)} run {shlex.quote(task_id)} "
+            f"umask 077; TGQ_HOME={shlex.quote(str(target_data_dir))} "
+            f"{shlex.quote(binary)} run --scheduled-id={shlex.quote(task_id)} "
             f">> {shlex.quote(str(cron_log))} 2>&1"
         ).replace("%", r"\%")
         lines.append(f"{cron} {cmd}")
@@ -143,9 +159,16 @@ def merge_crontab(existing: str, block_lines: list[str]) -> str:
     return f"{text}\n" if text else ""
 
 
+def _c_locale_env() -> dict[str, str]:
+    env = dict(os.environ)
+    env["LC_ALL"] = "C"
+    env["LANG"] = "C"
+    return env
+
+
 def read_crontab() -> str:
     try:
-        proc = subprocess.run(["crontab", "-l"], capture_output=True, text=True)
+        proc = subprocess.run(["crontab", "-l"], capture_output=True, text=True, env=_c_locale_env())
     except FileNotFoundError as exc:
         raise RuntimeError("未找到 crontab 命令，请先安装 cron / cronie") from exc
     except OSError as exc:
@@ -161,7 +184,7 @@ def read_crontab() -> str:
 
 def write_crontab(text: str) -> None:
     try:
-        proc = subprocess.run(["crontab", "-"], input=text, text=True, capture_output=True)
+        proc = subprocess.run(["crontab", "-"], input=text, text=True, capture_output=True, env=_c_locale_env())
     except FileNotFoundError as exc:
         raise RuntimeError("未找到 crontab 命令，请先安装 cron / cronie") from exc
     except OSError as exc:
@@ -173,15 +196,18 @@ def write_crontab(text: str) -> None:
 
 def sync_crontab(cfg: dict) -> list[str]:
     ensure_data_dir()
-    lines = build_cron_lines(cfg)
-    existing = read_crontab()
-    write_crontab(merge_crontab(existing, lines))
-    return lines
+    with file_lock("cron.lock"):
+        lines = build_cron_lines(cfg)
+        existing = read_crontab()
+        write_crontab(merge_crontab(existing, lines))
+        return lines
 
 
 def remove_crontab() -> None:
-    existing = read_crontab()
-    write_crontab(merge_crontab(existing, []))
+    ensure_data_dir()
+    with file_lock("cron.lock"):
+        existing = read_crontab()
+        write_crontab(merge_crontab(existing, []))
 
 
 def get_current_block() -> list[str]:

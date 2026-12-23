@@ -14,31 +14,36 @@ from zoneinfo import ZoneInfo
 
 from . import __version__, notify, qqbot_qr, runner, scheduler, tg_client, ui
 from .config import (
+    ConfigError,
+    apply_qq_binding,
+    build_install_command,
     ensure_data_dir,
     find_bin_dir,
     find_task,
+    find_task_by_id,
     generate_task_id,
     get_data_dir,
     get_install_dir,
     load_config,
     load_state,
     make_task,
+    parse_chat_id,
     read_log_tail,
     redact_config,
-    save_config,
-    save_state,
+    remove_task_by_key,
     session_path,
+    update_config,
+    validate_timezone,
 )
 
+_parse_chat_id = parse_chat_id
 
-def _parse_chat_id(raw: str):
-    text = str(raw or "").strip()
-    if re.fullmatch(r"-?\d+", text):
-        try:
-            return int(text)
-        except ValueError:
-            return text
-    return text
+
+def _commit_config(cfg: dict, mutator) -> object:
+    latest, res = update_config(mutator)
+    cfg.clear()
+    cfg.update(latest)
+    return res
 
 
 def _display_user(cfg: dict) -> str:
@@ -104,9 +109,13 @@ def print_tasks(cfg: dict, state: dict | None = None) -> None:
         entry = task_states.get(task_id) if isinstance(task_states.get(task_id), dict) else {}
         last = "未运行"
         if entry:
-            last_date = entry.get("last_ok_date") or entry.get("last_date") or "-"
+            last_ok = entry.get("last_ok_date") or entry.get("last_date") or "-"
+            last_run = str(entry.get("last_run_at") or "")[:10] or last_ok
             st = entry.get("status") or "-"
-            last = f"{last_date} ({st})"
+            if st == "ok":
+                last = f"{last_ok} (ok)"
+            else:
+                last = f"{last_run} ({st}，上次成功 {last_ok})"
         print(f" {ui.cyan(f'[{index}]')} {ui.bold(name)} {ui.gray(f'({task_id})')} · {status_badge}")
         print(f"     群: {chat} | 命令: {command}")
         extra = ""
@@ -176,15 +185,8 @@ def _print_push_results(results: list[dict]) -> None:
 
 
 async def _send_tg_saved_async(cfg: dict, text: str) -> dict:
-    client = tg_client.create_client(cfg)
-    await client.connect()
-    try:
+    async with tg_client.open_client(cfg) as client:
         return await tg_client.send_saved_message(client, text)
-    finally:
-        try:
-            await client.disconnect()
-        except Exception:
-            pass
 
 
 def send_test_push(cfg: dict, only: str = "all") -> list[dict]:
@@ -247,7 +249,7 @@ def _print_header(cfg: dict) -> None:
     ui.hr()
     user_info = _display_user(cfg)
     if _session_exists():
-        account_text = user_info or "已登录（未记录用户信息）"
+        account_text = f"{user_info}（未联网验证）" if user_info else "已有会话（未联网验证）"
         print(f"  TG 账号 : {ui.green(account_text)}")
     else:
         print(f"  TG 账号 : {ui.yellow('未登录')}")
@@ -337,6 +339,8 @@ def _menu_account(cfg: dict) -> None:
 
 def _account_login(cfg: dict) -> None:
     tg = cfg.setdefault("telegram", {})
+    old_id = tg.get("api_id")
+    old_phone = str(tg.get("phone") or "").strip()
     current_id = tg.get("api_id")
     raw_id = ui.ask("api_id（my.telegram.org 获取）", str(current_id) if current_id else "")
     if raw_id:
@@ -358,9 +362,15 @@ def _account_login(cfg: dict) -> None:
     if not tg.get("api_hash"):
         ui.warn("api_hash 不能为空")
         return
-    phone = ui.ask("手机号（含国家码，如 +8613800000000）", str(tg.get("phone") or ""))
-    tg["phone"] = phone.strip()
-    save_config(cfg)
+    phone = ui.ask("手机号（含国家码，如 +8613800000000）", old_phone).strip()
+    tg["phone"] = phone
+    if _session_exists() and ((old_phone and phone and phone != old_phone) or (old_id and tg["api_id"] != old_id)):
+        ui.warn("检测到已有本地会话文件，直接登录会复用旧账号会话而不会切换到新账号。")
+        if ui.confirm("是否先清除旧本地会话再登录新账号？", True):
+            asyncio.run(tg_client.logout(cfg, local_only=True))
+            tg["user_info"] = ""
+    tg_snapshot = copy.deepcopy(tg)
+    _commit_config(cfg, lambda c: c.setdefault("telegram", {}).update(tg_snapshot))
     ui.info("正在登录 Telegram...")
     try:
         display = asyncio.run(
@@ -372,8 +382,11 @@ def _account_login(cfg: dict) -> None:
                 ok_fn=ui.ok,
             )
         )
-        tg["user_info"] = display
-        save_config(cfg)
+        phone_after = str((cfg.get("telegram") or {}).get("phone") or "")
+        _commit_config(
+            cfg,
+            lambda c: c.setdefault("telegram", {}).update({"user_info": display, "phone": phone_after}),
+        )
     except ui.UserCancelled:
         raise
     except Exception as exc:
@@ -388,8 +401,7 @@ def _account_status(cfg: dict) -> None:
         ui.err(f"检查失败: {exc}")
         return
     if logged_in:
-        cfg.setdefault("telegram", {})["user_info"] = display
-        save_config(cfg)
+        _commit_config(cfg, lambda c: c.setdefault("telegram", {}).__setitem__("user_info", display))
         ui.ok(f"在线: {display}")
     else:
         ui.warn(f"未登录: {display}")
@@ -415,13 +427,18 @@ def _account_logout(cfg: dict) -> None:
     if not ui.confirm("确定退出当前 Telegram 登录并删除本地会话文件？", False):
         return
     try:
-        asyncio.run(tg_client.logout(cfg))
+        res = asyncio.run(tg_client.logout(cfg))
     except Exception as exc:
         ui.err(f"退出登录失败: {exc}")
         return
     cfg.setdefault("telegram", {})["user_info"] = ""
-    save_config(cfg)
-    ui.ok("已退出登录")
+    update_config(lambda c: c.setdefault("telegram", {}).__setitem__("user_info", ""))
+    if not res.get("local_removed"):
+        ui.err(f"本地会话清理失败: {res.get('local_error')}")
+    elif not res.get("remote_ok"):
+        ui.warn(f"已删除本地会话，但远端注销失败（Telegram 服务端会话可能仍有效）: {res.get('remote_error')}")
+    else:
+        ui.ok("已退出登录并删除本地会话")
 
 
 def _menu_tasks(cfg: dict) -> None:
@@ -615,11 +632,14 @@ def _task_add(cfg: dict) -> None:
     balance_threshold: float | None = None
     balance_regex = ""
     balance_alert_mode = "first"
+    unknown_as_ok = True
     if ui.confirm("是否修改高级项（默认: 延迟 0~1800s / 等回复 15s / 重试 1 次 / 全部通知 / 无余额报警）？", False):
         delay_min = ui.ask_int("最小随机延迟秒数", delay_min, 0)
         delay_max = ui.ask_int("最大随机延迟秒数", max(delay_min, delay_max), delay_min)
         wait_reply = ui.ask_int("等待回复秒数（0 表示不等待）", wait_reply, 0)
         reply_from = ui.ask("仅匹配回复者用户名或 ID（留空不限）", reply_from).strip()
+        strict = ui.confirm("严格回复模式（无回复或无法识别语义时判失败）？", False)
+        unknown_as_ok = not strict
         retries = ui.ask_int("失败重试次数", retries, 0)
         retry_delay = ui.ask_int("重试间隔秒数", retry_delay, 1)
         notify_on = _ask_notify_on(notify_on)
@@ -645,9 +665,17 @@ def _task_add(cfg: dict) -> None:
         balance_threshold=balance_threshold,
         balance_regex=balance_regex,
         balance_alert_mode=balance_alert_mode,
+        unknown_as_ok=unknown_as_ok,
     )
-    tasks.append(task)
-    save_config(cfg)
+    def _append_task(latest: dict) -> str:
+        tlist = latest.setdefault("tasks", [])
+        latest_ids = {str(t.get("id")) for t in tlist if isinstance(t, dict)}
+        if task["id"] in latest_ids:
+            task["id"] = generate_task_id(latest_ids)
+        tlist.append(copy.deepcopy(task))
+        return str(task["id"])
+
+    task_id = _commit_config(cfg, _append_task)
     ui.ok(f"已添加任务 {task_id}: {name}")
     _ask_sync_cron(cfg)
 
@@ -674,7 +702,8 @@ def _task_edit(cfg: dict) -> None:
         print(f" 3. 签到命令   : {task.get('command') or '-'}")
         print(f" 4. 定时       : {task.get('cron') or '-'}")
         print(f" 5. 随机延迟   : {task.get('delay_min', 0)}~{task.get('delay_max', 0)} 秒")
-        print(f" 6. 等待回复   : {task.get('wait_reply', 15)} 秒（限定回复者: {task.get('reply_from') or '不限'}）")
+        strict_label = "严格（未知判失败）" if not task.get("unknown_as_ok", True) else "宽松"
+        print(f" 6. 等待回复   : {task.get('wait_reply', 15)} 秒（限定回复者: {task.get('reply_from') or '不限'}，模式: {strict_label}）")
         print(f" 7. 重试设置   : {task.get('retries', 1)} 次，间隔 {task.get('retry_delay', 120)} 秒")
         bal_th = task.get("balance_threshold")
         bal_mode = str(task.get("balance_alert_mode") or "first")
@@ -713,7 +742,10 @@ def _task_edit(cfg: dict) -> None:
         elif choice == "6":
             cur_wait = int(task.get("wait_reply", 15) or 0)
             task["wait_reply"] = ui.ask_int("等待回复秒数（0 表示不等待）", cur_wait, 0)
-            task["reply_from"] = ui.ask("仅匹配回复者用户名或 ID（留空不限）", str(task.get("reply_from") or "")).strip()
+            raw_rf = ui.ask("仅匹配回复者用户名或 ID（输入 clear 清除限制）", str(task.get("reply_from") or "")).strip()
+            task["reply_from"] = "" if raw_rf.lower() in ("clear", "none", "-") else raw_rf
+            strict = ui.confirm("严格回复模式（无回复或无法识别语义时判失败）？", not bool(task.get("unknown_as_ok", True)))
+            task["unknown_as_ok"] = not strict
         elif choice == "7":
             cur_retries = int(task.get("retries", 1) or 0)
             cur_delay = int(task.get("retry_delay", 120) or 120)
@@ -733,7 +765,20 @@ def _task_edit(cfg: dict) -> None:
         else:
             ui.warn("无效选项")
             continue
-        save_config(cfg)
+        task_snapshot = copy.deepcopy(task)
+        target_tid = str(task_snapshot.get("id") or "")
+
+        def _replace_task(latest: dict) -> None:
+            tlist = latest.setdefault("tasks", [])
+            for idx, item in enumerate(tlist):
+                if isinstance(item, dict) and str(item.get("id") or "") == target_tid:
+                    tlist[idx] = copy.deepcopy(task_snapshot)
+                    return
+
+        _commit_config(cfg, _replace_task)
+        refreshed = find_task_by_id(cfg, target_tid)
+        if refreshed is not None:
+            task = refreshed
         ui.ok("已保存")
     if cron_changed:
         _ask_sync_cron(cfg)
@@ -748,8 +793,15 @@ def _task_toggle(cfg: dict) -> None:
     action = "停用" if currently_enabled else "启用"
     if not ui.confirm(f"任务 {task.get('name')} 当前{'启用' if currently_enabled else '停用'}，是否{action}？", True):
         return
-    task["enabled"] = not currently_enabled
-    save_config(cfg)
+    tid = str(task.get("id") or "")
+    new_state = not currently_enabled
+
+    def _toggle_task(latest: dict) -> None:
+        t = find_task_by_id(latest, tid)
+        if t is not None:
+            t["enabled"] = new_state
+
+    _commit_config(cfg, _toggle_task)
     ui.ok(f"任务已{action}")
     _ask_sync_cron(cfg)
 
@@ -761,17 +813,12 @@ def _task_delete(cfg: dict) -> None:
         return
     if not ui.confirm(f"确定删除任务 {task.get('name')} ({task.get('id')})？", False):
         return
-    tasks = cfg.get("tasks") if isinstance(cfg.get("tasks"), list) else []
-    cfg["tasks"] = [item for item in tasks if item is not task]
-    save_config(cfg)
-    try:
-        state = load_state()
-        state_tasks = state.get("tasks") if isinstance(state.get("tasks"), dict) else {}
-        if str(task.get("id")) in state_tasks:
-            state_tasks.pop(str(task.get("id")), None)
-            save_state(state)
-    except Exception:
-        pass
+    latest_cfg, removed = remove_task_by_key(str(task.get("id") or ""))
+    if not removed:
+        ui.err("任务已不存在")
+        return
+    cfg.clear()
+    cfg.update(latest_cfg)
     ui.ok("任务已删除")
     _ask_sync_cron(cfg)
 
@@ -790,10 +837,13 @@ def _menu_run(cfg: dict) -> None:
         task_ids = [str(only_task.get("id"))]
         run_all = False
     else:
-        choice = ui.ask("输入任务序号 / ID（a 全部已启用，0 返回）", "a").strip()
+        enabled_cnt = sum(1 for t in tasks if isinstance(t, dict) and t.get("enabled"))
+        choice = ui.ask(f"输入任务序号 / ID（a 全部 {enabled_cnt} 个已启用任务，0 返回）", "0").strip()
         if choice.lower() in ("0", "q", ""):
             return
         if choice.lower() in ("a", "all"):
+            if not ui.confirm(f"将强制立即执行全部 {enabled_cnt} 个已启用任务（忽略今日已签记录与随机延迟），确认继续？", False):
+                return
             task_ids = None
             run_all = True
         else:
@@ -818,19 +868,19 @@ def _menu_run(cfg: dict) -> None:
 
 
 def _menu_proxy(cfg: dict) -> None:
-    proxy = cfg.setdefault("proxy", {})
+    proxy = copy.deepcopy(cfg.get("proxy") if isinstance(cfg.get("proxy"), dict) else {})
     ui.info("说明：仅 Telegram 连接走代理；QQ 官方机器人与 Webhook 始终直连，不走代理。")
     enabled = ui.confirm("是否启用代理？", bool(proxy.get("enabled")))
     proxy["enabled"] = enabled
     if not enabled:
-        save_config(cfg)
+        _commit_config(cfg, lambda c: c.setdefault("proxy", {}).__setitem__("enabled", False))
         ui.ok("已关闭代理")
         return
-    scheme = ui.ask("代理协议（socks5 / http）", str(proxy.get("scheme") or "socks5")).strip().lower()
-    if scheme in ("socks5", "http"):
+    scheme = ui.ask("代理协议（socks5 / socks4 / http）", str(proxy.get("scheme") or "socks5")).strip().lower()
+    if scheme in ("socks5", "socks4", "http"):
         proxy["scheme"] = scheme
     else:
-        ui.warn("仅支持 socks5 或 http，保持原值")
+        ui.warn("仅支持 socks5 / socks4 / http，保持原值")
     host = ui.ask("代理主机", str(proxy.get("host") or "127.0.0.1")).strip()
     if host:
         proxy["host"] = host
@@ -843,7 +893,7 @@ def _menu_proxy(cfg: dict) -> None:
     password = ui.ask_secret("代理密码（可选）", keep_existing=bool(proxy.get("password")))
     if password is not None:
         proxy["password"] = password
-    save_config(cfg)
+    _commit_config(cfg, lambda c: c.setdefault("proxy", {}).update(copy.deepcopy(proxy)))
     ui.ok("代理设置已保存")
 
 
@@ -876,9 +926,12 @@ def _menu_notify(cfg: dict) -> None:
                 f"TG 收藏夹推送当前{'已开启' if current else '已关闭'}，是否{'关闭' if current else '开启'}？",
                 True,
             ):
-                section["enabled"] = not current
-                save_config(cfg)
-                ui.ok(f"TG 收藏夹推送已{'开启' if section['enabled'] else '关闭'}")
+                new_val = not current
+                _commit_config(
+                    cfg,
+                    lambda c: c.setdefault("notify", {}).setdefault("tg_saved", {}).__setitem__("enabled", new_val),
+                )
+                ui.ok(f"TG 收藏夹推送已{'开启' if new_val else '关闭'}")
         elif choice == "2":
             _menu_qqbot(cfg)
         elif choice == "3":
@@ -922,9 +975,12 @@ def _menu_qqbot(cfg: dict) -> None:
         if choice == "":
             continue
         if choice == "1":
-            qq["enabled"] = not enabled
-            save_config(cfg)
-            ui.ok(f"QQ 机器人推送已{'启用' if qq['enabled'] else '关闭'}")
+            new_enabled = not enabled
+            _commit_config(
+                cfg,
+                lambda c: c.setdefault("notify", {}).setdefault("qqbot", {}).__setitem__("enabled", new_enabled),
+            )
+            ui.ok(f"QQ 机器人推送已{'启用' if new_enabled else '关闭'}")
         elif choice == "2":
             _qq_bind(cfg)
             ui.pause()
@@ -933,37 +989,51 @@ def _menu_qqbot(cfg: dict) -> None:
             _print_push_results(send_test_push(cfg, "qqbot"))
             ui.pause()
         elif choice == "4":
+            qq_updates: dict = {}
             app_id = ui.ask("AppID", str(qq.get("app_id") or "")).strip()
             if app_id:
-                qq["app_id"] = app_id
+                qq_updates["app_id"] = app_id
             secret = ui.ask_secret("AppSecret", keep_existing=has_secret)
             if secret is not None:
-                qq["app_secret"] = secret.strip()
+                qq_updates["app_secret"] = secret.strip()
             scene = ui.ask("Scene（c2c / group / channel / dms）", str(qq.get("scene") or "c2c")).strip().lower()
             if scene in notify.QQ_SCENES:
-                qq["scene"] = scene
+                qq_updates["scene"] = scene
             else:
                 ui.warn("Scene 无效，保持原值")
             target = ui.ask("Target（用户 openid / 群 openid / 子频道 ID / 频道 ID）", str(qq.get("target") or "")).strip()
-            qq["target"] = target
-            if qq.get("app_id") and qq.get("app_secret") and qq.get("target"):
-                qq["enabled"] = True
-            save_config(cfg)
+            qq_updates["target"] = target
+
+            def _update_qq_manual(latest: dict) -> None:
+                sec = latest.setdefault("notify", {}).setdefault("qqbot", {})
+                sec.update(qq_updates)
+                if sec.get("app_id") and sec.get("app_secret") and sec.get("target"):
+                    sec["enabled"] = True
+
+            _commit_config(cfg, _update_qq_manual)
             ui.ok("QQ 机器人配置已保存")
         elif choice == "5":
             target = ui.ask("Target（用户 openid / 群 openid / 子频道 ID / 频道 ID）", str(qq.get("target") or "")).strip()
-            qq["target"] = target
-            save_config(cfg)
+            _commit_config(
+                cfg,
+                lambda c: c.setdefault("notify", {}).setdefault("qqbot", {}).__setitem__("target", target),
+            )
             ui.ok("Target 已更新")
         elif choice == "6":
-            qq["markdown"] = not md_on
-            save_config(cfg)
+            _commit_config(
+                cfg,
+                lambda c: c.setdefault("notify", {}).setdefault("qqbot", {}).__setitem__("markdown", not md_on),
+            )
         elif choice == "7":
-            qq["sanitize_urls"] = not san_on
-            save_config(cfg)
+            _commit_config(
+                cfg,
+                lambda c: c.setdefault("notify", {}).setdefault("qqbot", {}).__setitem__("sanitize_urls", not san_on),
+            )
         elif choice == "8":
-            qq["sandbox"] = not sb_on
-            save_config(cfg)
+            _commit_config(
+                cfg,
+                lambda c: c.setdefault("notify", {}).setdefault("qqbot", {}).__setitem__("sandbox", not sb_on),
+            )
         elif choice == "9":
             _qq_advanced(cfg)
         else:
@@ -972,24 +1042,27 @@ def _menu_qqbot(cfg: dict) -> None:
 
 def _qq_advanced(cfg: dict) -> None:
     qq = cfg.setdefault("notify", {}).setdefault("qqbot", {})
-    server = ui.ask("API Server（留空使用官方默认）", str(qq.get("server") or "")).strip()
-    if server and not notify.is_valid_https_url(server):
-        ui.warn("API Server 必须是合法 HTTPS URL，未保存")
-    else:
-        qq["server"] = server
-    token_url = ui.ask("Token URL（留空使用官方默认）", str(qq.get("token_url") or "")).strip()
-    if token_url:
-        if not notify.is_valid_https_url(token_url):
-            ui.warn("Token URL 必须是合法 HTTPS URL，未保存")
+    qq_updates: dict[str, str] = {}
+    ui.warn("注意：自定义 API Server 会收到真实的 QQBot Access Token，仅在完全信任该服务器时设置。")
+    raw_server = ui.ask("API Server（输入 default/clear 恢复官方默认）", str(qq.get("server") or "")).strip()
+    if raw_server.lower() in ("default", "clear", "-"):
+        qq_updates["server"] = ""
+    elif raw_server:
+        if not notify.is_valid_qq_api_base(raw_server):
+            ui.warn("API Server 必须是无查询串的合法 HTTPS URL，未保存")
         else:
-            host = (urllib.parse.urlsplit(token_url).hostname or "").rstrip(".").lower()
-            if host not in notify.QQ_TOKEN_HOSTS:
-                ui.warn("Token URL 主机必须是 api.bot.qq.com 或 bots.qq.com，未保存")
-            else:
-                qq["token_url"] = token_url
-    else:
-        qq["token_url"] = ""
-    save_config(cfg)
+            qq_updates["server"] = raw_server
+    raw_token_url = ui.ask("Token URL（输入 default/clear 恢复官方默认）", str(qq.get("token_url") or "")).strip()
+    if raw_token_url.lower() in ("default", "clear", "-"):
+        qq_updates["token_url"] = ""
+    elif raw_token_url:
+        _, tok_err = notify._resolve_token_url(raw_token_url)
+        if tok_err:
+            ui.warn(f"Token URL 无效（{tok_err}），未保存")
+        else:
+            qq_updates["token_url"] = raw_token_url
+    if qq_updates:
+        _commit_config(cfg, lambda c: c.setdefault("notify", {}).setdefault("qqbot", {}).update(qq_updates))
     ui.ok("高级设置已保存")
 
 
@@ -1019,33 +1092,22 @@ def _qq_bind(cfg: dict) -> None:
     except Exception as exc:
         ui.err(f"绑定失败: {exc}")
         return
-    qq = cfg.setdefault("notify", {}).setdefault("qqbot", {})
-    old_app_id = str(qq.get("app_id") or "")
-    new_app_id = str(result.get("app_id") or "").strip()
-    new_secret = str(result.get("app_secret") or "").strip()
-    if new_app_id:
-        qq["app_id"] = new_app_id
-    if new_secret:
-        qq["app_secret"] = new_secret
-    else:
+    latest_cfg, summary = update_config(lambda c: apply_qq_binding(c, result))
+    cfg.clear()
+    cfg.update(latest_cfg)
+    if not summary["has_secret"]:
         ui.warn("绑定未返回 AppSecret，保留原有值")
-    user_openid = str(result.get("user_openid") or "").strip()
-    scene = str(qq.get("scene") or "c2c")
-    if old_app_id and new_app_id and old_app_id != new_app_id and scene == "c2c":
-        qq["target"] = ""
-    if user_openid and scene == "c2c":
-        qq["target"] = user_openid
-    qq["enabled"] = True
-    save_config(cfg)
     ui.ok("QQ 机器人绑定成功，已保存并启用")
-    print(f"  AppID: {qq['app_id']}")
+    print(f"  AppID: {summary['app_id']}")
+    user_openid = summary["user_openid"]
+    scene = summary["scene"]
     if user_openid:
         print(f"  User OpenID: {user_openid}")
         if scene != "c2c":
             ui.warn(f"当前 scene 为 {scene}，未自动覆盖 target，请按需手动更新")
-    elif not qq.get("target"):
+    elif not summary["target"]:
         ui.warn("未返回 user_openid，请先用手机 QQ 给该机器人发一条消息或手动填写 target")
-    if qq.get("target") and ui.confirm("是否立即发送测试推送？", True):
+    if summary["target"] and ui.confirm("是否立即发送测试推送？", True):
         ui.info("正在发送 QQ 测试推送...")
         _print_push_results(send_test_push(cfg, "qqbot"))
 
@@ -1053,27 +1115,36 @@ def _qq_bind(cfg: dict) -> None:
 def _webhook_settings(cfg: dict) -> None:
     webhook = cfg.setdefault("notify", {}).setdefault("webhook", {})
     ui.info("Webhook 直连发送，不走 Telegram 代理。")
-    webhook["enabled"] = ui.confirm("是否启用 Webhook？", bool(webhook.get("enabled")))
-    if not webhook["enabled"]:
-        save_config(cfg)
+    enabled = ui.confirm("是否启用 Webhook？", bool(webhook.get("enabled")))
+    if not enabled:
+        _commit_config(
+            cfg,
+            lambda c: c.setdefault("notify", {}).setdefault("webhook", {}).__setitem__("enabled", False),
+        )
         ui.ok("已关闭 Webhook")
         return
-    url = ui.ask("Webhook URL（http / https）", str(webhook.get("url") or "")).strip()
-    if url:
+    wh_updates: dict = {"enabled": True}
+    has_url = bool(str(webhook.get("url") or "").strip())
+    new_url = ui.ask_secret("Webhook URL（http/https，输入内容不回显）", keep_existing=has_url)
+    if new_url is not None:
+        url = new_url.strip()
         if notify.is_valid_webhook_url(url):
-            webhook["url"] = url
+            wh_updates["url"] = url
         else:
             ui.warn("Webhook URL 无效（仅支持 http/https，且不能包含 user:pass@），保持原值")
-    headers_default = json.dumps(webhook.get("headers") or {}, ensure_ascii=False)
-    raw_headers = ui.ask("自定义请求头 JSON", headers_default).strip()
-    try:
-        headers = json.loads(raw_headers) if raw_headers else {}
-        if not isinstance(headers, dict):
-            raise ValueError("not a dict")
-        webhook["headers"] = {str(key): str(value) for key, value in headers.items()}
-    except Exception:
-        ui.warn("请求头 JSON 无效，保持原值")
-    save_config(cfg)
+    has_headers = bool(webhook.get("headers"))
+    raw_headers = ui.ask_secret(
+        "自定义请求头 JSON（如 {\"Authorization\":\"Bearer ...\"}，输入 {} 清空，不回显）",
+        keep_existing=has_headers,
+    )
+    if raw_headers is not None:
+        text = raw_headers.strip()
+        headers, hdr_err = notify.validate_webhook_headers(text if text else "{}")
+        if hdr_err:
+            ui.warn(f"请求头无效（{hdr_err}），保持原值")
+        else:
+            wh_updates["headers"] = headers
+    _commit_config(cfg, lambda c: c.setdefault("notify", {}).setdefault("webhook", {}).update(wh_updates))
     ui.ok("Webhook 设置已保存")
 
 
@@ -1197,35 +1268,24 @@ def _menu_config(cfg: dict) -> None:
     current_tz = str(cfg.get("timezone") or "Asia/Shanghai")
     new_tz = ui.ask("时区（IANA 名称，如 Asia/Shanghai）", current_tz).strip()
     if new_tz and new_tz != current_tz:
-        tz_ok = False
-        try:
-            ZoneInfo(new_tz)
-            tz_ok = True
-        except Exception:
-            if new_tz in ("UTC", "Asia/Shanghai"):
-                tz_ok = True
-        if not tz_ok:
+        if not validate_timezone(new_tz):
             ui.err(f"无效时区（或系统缺少 tzdata）: {new_tz}，未保存")
         else:
             cfg["timezone"] = new_tz
-            save_config(cfg)
+            update_config(lambda c: c.__setitem__("timezone", new_tz))
             ui.ok(f"时区已设置为 {new_tz}")
     ui.warn("提醒：crontab 使用系统时区，请确保系统时区与任务时区一致。")
 
 
 def _menu_update(cfg: dict) -> None:
-    install_dir = get_install_dir()
-    install_sh = install_dir / "install.sh"
-    if not install_sh.exists():
-        ui.err(f"未找到安装脚本: {install_sh}")
+    try:
+        command = build_install_command("update")
+    except FileNotFoundError as exc:
+        ui.err(str(exc))
         return
     ui.info("更新将调用 install.sh --update；支持通过 TGQ_GH_PROXY / TGQ_PIP_INDEX 指定镜像。")
     if not ui.confirm("是否继续更新 tgq？", True):
         return
-    command = ["bash", str(install_sh), "--update", "--dir", str(install_dir)]
-    bin_dir = find_bin_dir(install_dir)
-    if bin_dir is not None:
-        command.extend(["--bin", str(bin_dir)])
     try:
         proc = subprocess.run(command, check=False)
     except Exception as exc:
@@ -1237,85 +1297,28 @@ def _menu_update(cfg: dict) -> None:
         ui.err(f"更新失败，退出码 {proc.returncode}")
 
 
-def _is_within(child: Path, parent: Path) -> bool:
-    try:
-        child.resolve().relative_to(parent.resolve())
-        return True
-    except ValueError:
-        return False
-
-
 def _menu_uninstall(cfg: dict) -> bool:
-    if not ui.confirm("确定要卸载 tgq 吗？", False):
-        return False
-    if not ui.confirm("再次确认：将移除定时任务、程序文件与命令软链接，是否继续？", False):
-        return False
-    data_dir = get_data_dir()
-    keep_data = ui.confirm(f"是否保留数据目录（{data_dir}）？", True)
     try:
-        scheduler.remove_crontab()
-    except Exception as exc:
-        ui.warn(f"移除 crontab 失败: {exc}")
-    install_dir = get_install_dir()
-    resolved_install = install_dir.resolve()
-    if resolved_install in (Path("/"), Path.home().resolve()):
-        ui.err(f"拒绝卸载不安全的目录: {resolved_install}")
+        command = build_install_command("uninstall")
+    except FileNotFoundError as exc:
+        ui.err(str(exc))
         return False
-    keep_install_dir_for_data = False
-    if keep_data and _is_within(data_dir, install_dir):
-        fallback = Path.home() / ".config" / "tgq"
-        try:
-            if fallback.resolve() != data_dir.resolve():
-                if fallback.exists():
-                    keep_install_dir_for_data = True
-                    ui.warn(f"目标目录 {fallback} 已存在，将保留数据在原路径 {data_dir}，避免覆盖")
-                else:
-                    fallback.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.move(str(data_dir), str(fallback))
-                    data_dir = fallback
-                    ui.info(f"数据目录已迁移至 {fallback}")
-        except Exception as exc:
-            ui.err(f"迁移数据目录失败: {exc}")
-            return False
-    if not keep_data:
-        try:
-            if data_dir.exists():
-                shutil.rmtree(data_dir, ignore_errors=True)
-        except Exception:
-            pass
-    for candidate in (
-        Path("/usr/local/bin/tgq"),
-        Path.home() / ".local" / "bin" / "tgq",
-    ):
-        try:
-            if candidate.is_symlink() and candidate.resolve() == (install_dir / "tgq").resolve():
-                candidate.unlink()
-        except OSError:
-            pass
-    known_entries = (
-        "tgq", "tgq_cli", "venv", ".venv", "tests",
-        "install.sh", "requirements.txt", "README.md", ".gitignore", "__pycache__",
-    )
     try:
-        if keep_install_dir_for_data:
-            for item_name in known_entries:
-                item = install_dir / item_name
-                if item.is_symlink() or item.is_file():
-                    item.unlink()
-                elif item.is_dir():
-                    shutil.rmtree(item, ignore_errors=True)
-        elif install_dir.exists():
-            shutil.rmtree(install_dir, ignore_errors=True)
+        proc = subprocess.run(command, check=False)
     except Exception as exc:
-        ui.err(f"删除安装目录失败: {exc}")
+        ui.err(f"卸载失败: {exc}")
         return False
-    ui.ok("tgq 已卸载")
-    return True
+    return proc.returncode == 0
 
 
-def run_menu() -> None:
+def run_menu() -> int:
     while True:
-        cfg = load_config()
+        try:
+            cfg = load_config()
+        except ConfigError as exc:
+            ui.err(str(exc))
+            ui.info("提示：请先运行 tgq doctor 检查配置文件或从备份恢复，再打开菜单。")
+            return 1
         try:
             _print_header(cfg)
             print(ui.green(" 1.") + " 账号管理")

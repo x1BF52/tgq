@@ -156,25 +156,43 @@ async def get_login_status(cfg: dict) -> tuple[bool, str]:
         return True, _format_user(me)
 
 
-def _remove_session_files() -> None:
+def _remove_session_files() -> list[str]:
     data_dir = get_data_dir()
+    errors: list[str] = []
     for name in _SESSION_FILENAMES:
         path = data_dir / name
         try:
             if path.is_file() or path.is_symlink():
                 path.unlink()
-        except OSError:
-            pass
+        except OSError as exc:
+            errors.append(f"{name}: {exc}")
+    return errors
 
 
-async def logout(cfg: dict) -> None:
+async def logout(cfg: dict, *, local_only: bool = False) -> dict:
+    remote_ok = False
+    remote_error = ""
     async with async_file_lock("session.lock"):
-        try:
-            async with _open_client_unlocked(cfg) as client:
-                if await client.is_user_authorized():
-                    await client.log_out()
-        finally:
-            _remove_session_files()
+        if not local_only:
+            try:
+                async with _open_client_unlocked(cfg) as client:
+                    if await client.is_user_authorized():
+                        revoked = await client.log_out()
+                        if revoked is False:
+                            remote_error = "Telegram 服务端未确认注销"
+                        else:
+                            remote_ok = True
+                    else:
+                        remote_ok = True
+            except Exception as exc:
+                remote_error = str(exc)[:200]
+        local_errors = _remove_session_files()
+    return {
+        "remote_ok": remote_ok,
+        "remote_error": remote_error,
+        "local_removed": not local_errors,
+        "local_error": "; ".join(local_errors),
+    }
 
 
 async def list_groups(cfg: dict, limit: int = 50) -> list[dict]:
@@ -300,7 +318,10 @@ async def send_checkin(client, task: dict) -> dict:
 
     async def matches(event: object, sent: object) -> bool:
         sent_id = getattr(sent, "id", None)
-        is_reply = sent_id is not None and getattr(event, "reply_to_msg_id", None) == sent_id
+        reply_id = getattr(event, "reply_to_msg_id", None)
+        if sent_id is not None and reply_id is not None and reply_id != sent_id:
+            return False
+        is_reply = sent_id is not None and reply_id == sent_id
         if reply_from:
             if is_reply:
                 return await sender_matches(event, sent, reply_from, require_after=False)

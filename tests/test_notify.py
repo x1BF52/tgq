@@ -573,6 +573,68 @@ class NotifyTests(unittest.TestCase):
         notify.reset_qq_cache()
         self.assertGreater(notify._qq_gen, before)
 
+    def test_http_200_read_error_fails_instead_of_empty_success(self):
+        class FailingBodyResponse:
+            status = 200
+            headers = {"Content-Type": "text/plain"}
+
+            def read(self, n=-1):
+                raise TimeoutError("stream interrupted")
+
+            def close(self):
+                pass
+
+        opener = FakeOpener([FailingBodyResponse()])
+        res = notify.send_webhook({"url": "https://hook.example/cb"}, "T", "B", {}, opener=opener)
+        self.assertFalse(res["ok"])
+        self.assertIn("read failed", res["error"])
+
+    def test_webhook_rejects_reserved_and_invalid_headers(self):
+        opener = FakeOpener()
+        for bad_headers in (
+            {"Host": "evil.example"},
+            {"Content-Length": "10"},
+            {"X-Bad": "line1\r\nInjected: 1"},
+            {"Bad Header": "val"},
+            "{not-json",
+        ):
+            with self.subTest(bad_headers=bad_headers):
+                res = notify.send_webhook(
+                    {"url": "https://hook.example/cb", "headers": bad_headers},
+                    "T",
+                    "B",
+                    {},
+                    opener=opener,
+                )
+                self.assertFalse(res["ok"])
+        self.assertEqual(opener.requests, [])
+
+    def test_qq_bot_rejects_query_string_on_server(self):
+        opener = FakeOpener()
+        for bad_server in (
+            "https://api.bot.qq.com?foo=bar",
+            "https://api.bot.qq.com?",
+            "https://api.bot.qq.com#frag",
+        ):
+            res = notify.send_qq_bot(
+                self.qq_cfg(server=bad_server),
+                "T",
+                "B",
+                opener=opener,
+            )
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["error"], "invalid HTTPS URL")
+        self.assertEqual(opener.requests, [])
+
+    def test_webhook_large_2xx_json_truncated_still_succeeds(self):
+        big_json = '{"ok": true, "pad": "' + ("x" * (notify.MAX_HTTP_RESPONSE_BYTES + 1024)) + '"}'
+        opener = FakeOpener(
+            [FakeResponse(big_json, status=200, headers={"Content-Type": "application/json"})]
+        )
+        res = notify.send_webhook({"url": "https://hook.example/cb"}, "T", "B", {}, opener=opener)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["status"], 200)
+
 
 if __name__ == "__main__":
     unittest.main()

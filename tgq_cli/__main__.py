@@ -3,35 +3,33 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import math
 import re
 import subprocess
 import sys
 
 from . import __version__, qqbot_qr, scheduler, tg_client, ui
 from .config import (
+    apply_qq_binding,
+    build_install_command,
     find_bin_dir,
     find_task,
     generate_task_id,
     get_install_dir,
     load_config,
+    load_state,
     make_task,
+    parse_chat_id,
     read_log_tail,
     redact_config,
-    save_config,
-    save_state,
-    load_state,
+    remove_task_by_key,
+    update_config,
     validate_task_id,
+    validate_timezone,
 )
 
 
-def _parse_chat_id(raw: str):
-    text = str(raw or "").strip()
-    if re.fullmatch(r"-?\d+", text):
-        try:
-            return int(text)
-        except ValueError:
-            return text
-    return text
+_parse_chat_id = parse_chat_id
 
 
 def _ensure_telegram_config(cfg: dict) -> None:
@@ -51,7 +49,12 @@ def _ensure_telegram_config(cfg: dict) -> None:
             raise RuntimeError("api_hash 不能为空")
     if not tg.get("phone"):
         tg["phone"] = ui.ask("手机号（含国家码，如 +8613800000000）", "").strip()
-    save_config(cfg)
+    tg_updates = {
+        "api_id": tg.get("api_id"),
+        "api_hash": tg.get("api_hash"),
+        "phone": tg.get("phone"),
+    }
+    update_config(lambda c: c.setdefault("telegram", {}).update(tg_updates))
 
 
 def cmd_login(args) -> int:
@@ -70,20 +73,29 @@ def cmd_login(args) -> int:
     except Exception as exc:
         ui.err(f"登录失败: {exc}")
         return 1
-    cfg.setdefault("telegram", {})["user_info"] = display
-    save_config(cfg)
+    phone = str((cfg.get("telegram") or {}).get("phone") or "")
+    update_config(lambda c: c.setdefault("telegram", {}).update({"user_info": display, "phone": phone}))
     return 0
 
 
 def cmd_logout(args) -> int:
     cfg = load_config()
+    local_only = bool(getattr(args, "local_only", False))
     try:
-        asyncio.run(tg_client.logout(cfg))
+        res = asyncio.run(tg_client.logout(cfg, local_only=local_only))
     except Exception as exc:
         ui.err(f"退出登录失败: {exc}")
         return 1
-    cfg.setdefault("telegram", {})["user_info"] = ""
-    save_config(cfg)
+    update_config(lambda c: c.setdefault("telegram", {}).__setitem__("user_info", ""))
+    if not res.get("local_removed"):
+        ui.err(f"本地会话清理失败: {res.get('local_error')}")
+        return 1
+    if local_only:
+        ui.ok("已清除本地会话文件（未撤销 Telegram 服务端会话）")
+        return 0
+    if not res.get("remote_ok"):
+        ui.warn(f"已清除本地会话，但远端注销失败（该会话在 Telegram 服务端可能仍然有效）: {res.get('remote_error')}")
+        return 1
     ui.ok("已退出登录并删除本地会话")
     return 0
 
@@ -100,8 +112,7 @@ def cmd_status(args) -> int:
             ui.err(f"检查状态失败: {exc}")
         return 1
     if logged_in:
-        cfg.setdefault("telegram", {})["user_info"] = display
-        save_config(cfg)
+        update_config(lambda c: c.setdefault("telegram", {}).__setitem__("user_info", display))
         if as_json:
             print(json.dumps({"ok": True, "logged_in": True, "user": display}, ensure_ascii=False))
         else:
@@ -164,7 +175,7 @@ def cmd_add(args) -> int:
     name = args.name or ui.ask("任务名称", str(chat_id))
     if args.id:
         if not validate_task_id(args.id):
-            ui.err("任务 ID 只能包含字母、数字、下划线和短横线，长度 1~32")
+            ui.err("任务 ID 需以字母/数字/下划线开头，可含短横线，长度 1~32，且不能为保留词 all")
             return 1
         if args.id in existing_ids:
             ui.err(f"任务 ID 已存在: {args.id}")
@@ -172,9 +183,13 @@ def cmd_add(args) -> int:
         task_id = args.id
     else:
         task_id = generate_task_id(existing_ids)
-    cron = (args.cron or scheduler.default_cron_for_system()).strip()
-    if not scheduler.validate_cron(cron):
+    raw_cron = args.cron if args.cron is not None else scheduler.default_cron_for_system()
+    if not scheduler.validate_cron(raw_cron):
         ui.err("cron 表达式无效（需要标准 5 段）")
+        return 1
+    cron = scheduler.normalize_cron(raw_cron)
+    if args.balance_threshold is not None and not math.isfinite(args.balance_threshold):
+        ui.err("余额报警阈值必须是有限数字")
         return 1
     notify_on = str(args.notify_on or "all").strip().lower()
     if notify_on not in ("all", "fail", "none"):
@@ -221,9 +236,19 @@ def cmd_add(args) -> int:
         failure_regex=args.failure_regex or "",
         unknown_as_ok=not bool(args.strict_reply),
     )
-    tasks.append(task)
-    save_config(cfg)
-    ui.ok(f"已添加任务 {task_id}: {name}")
+
+    def _add_task(latest: dict) -> str:
+        tlist = latest.setdefault("tasks", [])
+        latest_ids = {str(t.get("id")) for t in tlist if isinstance(t, dict)}
+        if task["id"] in latest_ids:
+            if args.id:
+                raise RuntimeError(f"任务 ID 已存在: {args.id}")
+            task["id"] = generate_task_id(latest_ids)
+        tlist.append(task)
+        return str(task["id"])
+
+    cfg, final_id = update_config(_add_task)
+    ui.ok(f"已添加任务 {final_id}: {name}")
     ui.info(
         f"定时: {cron} | 系统时区: {scheduler.system_tz_label()} | 配置时区: {cfg.get('timezone') or 'Asia/Shanghai'}"
     )
@@ -240,34 +265,27 @@ def cmd_add(args) -> int:
 
 
 def cmd_rm(args) -> int:
-    cfg = load_config()
-    task = find_task(cfg, args.key)
+    _, task = remove_task_by_key(args.key)
     if not task:
         ui.err(f"未找到任务: {args.key}")
         return 1
-    cfg["tasks"] = [item for item in (cfg.get("tasks") or []) if item is not task]
-    save_config(cfg)
-    try:
-        state = load_state()
-        state_tasks = state.get("tasks") if isinstance(state.get("tasks"), dict) else {}
-        if str(task.get("id")) in state_tasks:
-            state_tasks.pop(str(task.get("id")), None)
-            save_state(state)
-    except Exception:
-        pass
     ui.ok(f"已删除任务 {task.get('id')} ({task.get('name')})")
     ui.info("提示：运行 tgq cron sync 更新定时任务")
     return 0
 
 
 def cmd_enable(args, enabled: bool) -> int:
-    cfg = load_config()
-    task = find_task(cfg, args.key)
+    def _toggle(latest: dict):
+        task = find_task(latest, args.key)
+        if not task:
+            return None
+        task["enabled"] = enabled
+        return task
+
+    _, task = update_config(_toggle)
     if not task:
         ui.err(f"未找到任务: {args.key}")
         return 1
-    task["enabled"] = enabled
-    save_config(cfg)
     ui.ok(f"任务 {task.get('id')} 已{'启用' if enabled else '停用'}")
     ui.info("提示：运行 tgq cron sync 更新定时任务")
     return 0
@@ -276,20 +294,29 @@ def cmd_enable(args, enabled: bool) -> int:
 def cmd_run(args) -> int:
     cfg = load_config()
     as_json = bool(getattr(args, "json", False))
+    scheduled_id = getattr(args, "scheduled_id", None)
     targets = list(args.targets or [])
+    if scheduled_id is not None and targets:
+        msg = "--scheduled-id 不能与位置参数同时使用"
+        if as_json:
+            print(json.dumps({"ok": False, "error": msg, "results": []}, ensure_ascii=False))
+        else:
+            ui.err(msg)
+        return 1
     run_all = False
     task_ids = None
-    if not targets or "all" in targets:
-        run_all = True
-    else:
-        for key in targets:
-            if not find_task(cfg, str(key)):
-                if as_json:
-                    print(json.dumps({"ok": False, "error": f"未找到任务: {key}", "results": []}, ensure_ascii=False))
-                else:
-                    ui.err(f"未找到任务: {key}")
-                return 1
-        task_ids = targets
+    if scheduled_id is None:
+        if not targets or "all" in targets:
+            run_all = True
+        else:
+            for key in targets:
+                if not find_task(cfg, str(key)):
+                    if as_json:
+                        print(json.dumps({"ok": False, "error": f"未找到任务: {key}", "results": []}, ensure_ascii=False))
+                    else:
+                        ui.err(f"未找到任务: {key}")
+                    return 1
+            task_ids = targets
     from . import runner
     from .menu import print_run_results
 
@@ -301,6 +328,7 @@ def cmd_run(args) -> int:
                 run_all=run_all,
                 force=bool(args.force),
                 no_delay=bool(args.no_delay),
+                scheduled_id=scheduled_id,
             )
         )
     except Exception as exc:
@@ -374,46 +402,24 @@ def cmd_notify_qq_bind(args) -> int:
     except Exception as exc:
         ui.err(f"绑定失败: {exc}")
         return 1
-    qq = cfg.setdefault("notify", {}).setdefault("qqbot", {})
-    old_app_id = str(qq.get("app_id") or "")
-    new_app_id = str(result.get("app_id") or "").strip()
-    new_secret = str(result.get("app_secret") or "").strip()
-    if new_app_id:
-        qq["app_id"] = new_app_id
-    if new_secret:
-        qq["app_secret"] = new_secret
-    else:
+    _, summary = update_config(lambda c: apply_qq_binding(c, result))
+    if not summary["has_secret"]:
         ui.warn("绑定未返回 AppSecret，保留原有值")
-    user_openid = str(result.get("user_openid") or "").strip()
-    scene = str(qq.get("scene") or "c2c")
-    if old_app_id and new_app_id and old_app_id != new_app_id and scene == "c2c":
-        qq["target"] = ""
-    if user_openid and scene == "c2c":
-        qq["target"] = user_openid
-    qq["enabled"] = True
-    save_config(cfg)
     ui.ok("QQ 机器人绑定成功，已保存并启用")
-    print(f"  AppID: {qq['app_id']}")
+    print(f"  AppID: {summary['app_id']}")
+    user_openid = summary["user_openid"]
+    scene = summary["scene"]
     if user_openid:
         print(f"  User OpenID: {user_openid}")
         if scene != "c2c":
             ui.warn(f"当前 scene 为 {scene}，未自动覆盖 target，请按需手动更新")
-    elif not qq.get("target"):
+    elif not summary["target"]:
         ui.warn("未返回 user_openid，请先用手机 QQ 给该机器人发一条消息或手动填写 target")
     return 0
 
 
 def cmd_cron(args) -> int:
-    cfg = load_config()
     action = args.cron_cmd
-    if action == "sync":
-        try:
-            lines = scheduler.sync_crontab(cfg)
-        except Exception as exc:
-            ui.err(f"同步 crontab 失败: {exc}")
-            return 1
-        ui.ok(f"已同步 crontab，共 {len(lines)} 条 tgq 定时任务")
-        return 0
     if action == "rm":
         try:
             scheduler.remove_crontab()
@@ -422,7 +428,17 @@ def cmd_cron(args) -> int:
             return 1
         ui.ok("已清除全部 tgq 定时任务")
         return 0
+    if action == "sync":
+        cfg = load_config()
+        try:
+            lines = scheduler.sync_crontab(cfg)
+        except Exception as exc:
+            ui.err(f"同步 crontab 失败: {exc}")
+            return 1
+        ui.ok(f"已同步 crontab，共 {len(lines)} 条 tgq 定时任务")
+        return 0
     if action == "show":
+        cfg = load_config(backup_on_error=False, allow_corrupt=True)
         as_json = bool(getattr(args, "json", False))
         try:
             block = scheduler.get_current_block()
@@ -474,29 +490,20 @@ def cmd_log(args) -> int:
 
 
 def cmd_config(args) -> int:
-    cfg = load_config()
     as_json = bool(getattr(args, "json", False))
     if args.timezone:
-        from zoneinfo import ZoneInfo
-
         new_tz = args.timezone.strip()
-        tz_ok = False
-        try:
-            ZoneInfo(new_tz)
-            tz_ok = True
-        except Exception:
-            if new_tz in ("UTC", "Asia/Shanghai"):
-                tz_ok = True
-        if not tz_ok:
+        if not validate_timezone(new_tz):
             if as_json:
                 print(json.dumps({"ok": False, "error": f"无效时区（或系统缺少 tzdata）: {new_tz}"}, ensure_ascii=False))
             else:
                 ui.err(f"无效时区（或系统缺少 tzdata）: {new_tz}")
             return 1
-        cfg["timezone"] = new_tz
-        save_config(cfg)
+        cfg, _ = update_config(lambda c: c.__setitem__("timezone", new_tz))
         if not as_json:
             ui.ok(f"时区已设置为 {cfg['timezone']}")
+    else:
+        cfg = load_config()
     print(json.dumps(redact_config(cfg), indent=2, ensure_ascii=False))
     return 0
 
@@ -547,30 +554,27 @@ def cmd_balance_test(args) -> int:
 
 def cmd_update(args) -> int:
     install_dir = get_install_dir()
-    install_sh = install_dir / "install.sh"
-    if not install_sh.exists():
-        ui.err(f"未找到安装脚本: {install_sh}")
+    try:
+        command = build_install_command("update", install_dir=install_dir, bin_dir=find_bin_dir(install_dir))
+    except FileNotFoundError as exc:
+        ui.err(str(exc))
         return 1
-    command = ["bash", str(install_sh), "--update", "--dir", str(install_dir)]
-    bin_dir = find_bin_dir(install_dir)
-    if bin_dir is not None:
-        command.extend(["--bin", str(bin_dir)])
     proc = subprocess.run(command, check=False)
     return int(proc.returncode)
 
 
 def cmd_uninstall(args) -> int:
     install_dir = get_install_dir()
-    install_sh = install_dir / "install.sh"
-    if not install_sh.exists():
-        ui.err(f"未找到安装脚本: {install_sh}")
+    try:
+        command = build_install_command(
+            "uninstall",
+            install_dir=install_dir,
+            bin_dir=find_bin_dir(install_dir),
+            yes=bool(args.yes),
+        )
+    except FileNotFoundError as exc:
+        ui.err(str(exc))
         return 1
-    command = ["bash", str(install_sh), "--uninstall", "--dir", str(install_dir)]
-    bin_dir = find_bin_dir(install_dir)
-    if bin_dir is not None:
-        command.extend(["--bin", str(bin_dir)])
-    if args.yes:
-        command.append("--yes")
     proc = subprocess.run(command, check=False)
     return int(proc.returncode)
 
@@ -581,12 +585,13 @@ def build_parser() -> argparse.ArgumentParser:
         description="轻量 Telegram 个人号定时签到 CLI 管理工具",
     )
     parser.add_argument("-v", "--version", action="version", version=f"tgq {__version__}")
-    subparsers = parser.add_subparsers(dest="command")
+    subparsers = parser.add_subparsers(dest="subcommand")
 
     p_login = subparsers.add_parser("login", help="配置并登录 Telegram")
     p_login.set_defaults(func=cmd_login)
 
     p_logout = subparsers.add_parser("logout", help="退出 Telegram 登录")
+    p_logout.add_argument("--local-only", action="store_true", help="仅删除本地会话文件，不连网注销服务端会话")
     p_logout.set_defaults(func=cmd_logout)
 
     p_status = subparsers.add_parser("status", help="检查 Telegram 在线状态")
@@ -645,7 +650,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_run = subparsers.add_parser("run", help="立即执行签到任务")
     p_run.add_argument("targets", nargs="*", help="任务序号 / ID / 名称，或 all")
-    p_run.add_argument("--force", action="store_true", help="忽略今日已签到记录")
+    p_run.add_argument("--scheduled-id", default=None, help="仅供 cron 调用：按精确任务 ID 执行（仅启用任务，不回退序号/名称）")
+    p_run.add_argument("--force", action="store_true", help="忽略今日已签到记录并跳过随机延迟")
     p_run.add_argument("--no-delay", action="store_true", help="跳过随机延迟")
     p_run.add_argument("--json", action="store_true", help="以 JSON 输出")
     p_run.set_defaults(func=cmd_run)
@@ -704,18 +710,21 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    if not getattr(args, "command", None):
+    if not getattr(args, "subcommand", None):
         if not sys.stdin.isatty():
             parser.print_help(sys.stderr)
             return 2
         try:
             from . import menu
 
-            menu.run_menu()
-            return 0
+            return int(menu.run_menu() or 0)
         except (KeyboardInterrupt, ui.UserCancelled):
             print()
             return 130
+        except Exception as exc:
+            ui.err(str(exc))
+            ui.info("提示：可运行 tgq doctor 检查配置文件与环境状态。")
+            return 1
     try:
         return int(args.func(args))
     except (KeyboardInterrupt, ui.UserCancelled):
@@ -723,7 +732,10 @@ def main(argv: list[str] | None = None) -> int:
         ui.warn("已取消")
         return 130
     except Exception as exc:
-        ui.err(str(exc))
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+        else:
+            ui.err(str(exc))
         return 1
 
 

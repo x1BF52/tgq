@@ -19,7 +19,17 @@ except ImportError:  # pragma: no cover - non-POSIX
     fcntl = None  # type: ignore[assignment]
 
 REDACTED = "***REDACTED***"
-_TASK_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,32}")
+_TASK_ID_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_-]{0,31}")
+RESERVED_TASK_IDS = frozenset({"all"})
+INSTALL_MARKER_NAME = ".tgq-installed"
+
+
+class ConfigError(RuntimeError):
+    """Raised when config.json exists but cannot be read or parsed."""
+
+
+class StateError(RuntimeError):
+    """Raised when state.json exists but cannot be read or parsed."""
 
 
 @contextmanager
@@ -90,8 +100,30 @@ def get_install_dir() -> Path:
     return Path(__file__).resolve().parent.parent
 
 
+def read_install_meta(install_dir: Path | None = None) -> dict[str, str]:
+    root = install_dir or get_install_dir()
+    marker = root / INSTALL_MARKER_NAME
+    meta: dict[str, str] = {}
+    try:
+        text = marker.read_text(encoding="utf-8")
+    except OSError:
+        return meta
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        meta[key.strip()] = value.strip()
+    return meta
+
+
 def find_bin_dir(install_dir: Path | None = None) -> Path | None:
-    target = ((install_dir or get_install_dir()) / "tgq").resolve()
+    root = install_dir or get_install_dir()
+    meta = read_install_meta(root)
+    raw_meta_bin = meta.get("BIN_DIR", "").strip()
+    if raw_meta_bin:
+        return Path(raw_meta_bin)
+    target = (root / "tgq").resolve()
     for candidate in (Path("/usr/local/bin/tgq"), Path.home() / ".local" / "bin" / "tgq"):
         try:
             if candidate.is_symlink() and candidate.resolve() == target:
@@ -99,6 +131,48 @@ def find_bin_dir(install_dir: Path | None = None) -> Path | None:
         except OSError:
             continue
     return None
+
+
+def build_install_command(
+    mode: str,
+    *,
+    install_dir: Path | None = None,
+    bin_dir: Path | None = None,
+    yes: bool = False,
+) -> list[str]:
+    root = install_dir or get_install_dir()
+    install_sh = root / "install.sh"
+    if not install_sh.exists():
+        raise FileNotFoundError(f"未找到安装脚本: {install_sh}")
+    flag = "--update" if mode == "update" else "--uninstall"
+    command = ["bash", str(install_sh), flag, "--dir", str(root)]
+    resolved_bin = bin_dir if bin_dir is not None else find_bin_dir(root)
+    if resolved_bin is not None:
+        command.extend(["--bin", str(resolved_bin)])
+    if yes:
+        command.append("--yes")
+    return command
+
+
+def parse_chat_id(raw: object) -> int | str:
+    text = str(raw or "").strip()
+    if re.fullmatch(r"-?\d+", text):
+        try:
+            return int(text)
+        except ValueError:
+            return text
+    return text
+
+
+def validate_timezone(tz_name: str) -> bool:
+    name = str(tz_name or "").strip()
+    if not name:
+        return False
+    try:
+        ZoneInfo(name)
+        return True
+    except Exception:
+        return name in ("UTC", "Asia/Shanghai")
 
 
 def ensure_data_dir() -> Path:
@@ -216,37 +290,89 @@ def _deep_merge(base: dict, override: dict) -> dict:
     return result
 
 
-def load_config(*, backup_on_error: bool = True) -> dict:
-    cfg = default_config()
-    path = _config_path()
-    try:
-        with path.open("r", encoding="utf-8") as fh:
-            loaded = json.load(fh)
-    except OSError:
-        return cfg
-    except ValueError:
-        if backup_on_error:
-            _backup_corrupt_file(path)
-        return cfg
-    if not isinstance(loaded, dict):
-        if backup_on_error:
-            _backup_corrupt_file(path)
-        return cfg
-    return _deep_merge(cfg, loaded)
-
-
-def _backup_corrupt_file(path: Path) -> None:
+def _backup_corrupt_file(path: Path) -> Path | None:
     try:
         if path.is_file() and path.stat().st_size > 0:
-            bak = path.with_name(path.name + ".bak")
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
+            bak = path.with_name(f"{path.name}.bak.{stamp}")
+            counter = 1
+            while bak.exists():
+                bak = path.with_name(f"{path.name}.bak.{stamp}.{counter}")
+                counter += 1
             shutil.copy2(path, bak)
             try:
                 os.chmod(bak, 0o600)
             except OSError:
                 pass
-            print(f"[警告] {path} 解析失败，已备份至 {bak} 并回退默认值", file=sys.stderr)
+            print(f"[警告] {path} 解析失败，已备份至 {bak}", file=sys.stderr)
+            return bak
     except OSError:
         pass
+    return None
+
+
+def _validate_config_schema(loaded: dict) -> str:
+    for key in ("telegram", "proxy", "notify"):
+        if key in loaded and not isinstance(loaded[key], dict):
+            return f"{key} 字段必须是 JSON 对象"
+    if "tasks" in loaded and not isinstance(loaded["tasks"], list):
+        return "tasks 字段必须是 JSON 数组"
+    notify_val = loaded.get("notify")
+    if isinstance(notify_val, dict):
+        for ch in ("tg_saved", "qqbot", "webhook"):
+            if ch in notify_val and not isinstance(notify_val[ch], dict):
+                return f"notify.{ch} 字段必须是 JSON 对象"
+    return ""
+
+
+def _sanitize_corrupt_sections(loaded: dict) -> dict:
+    cleaned = dict(loaded)
+    for key in ("telegram", "proxy", "notify"):
+        if key in cleaned and not isinstance(cleaned[key], dict):
+            cleaned.pop(key, None)
+    if "tasks" in cleaned and not isinstance(cleaned["tasks"], list):
+        cleaned.pop("tasks", None)
+    if isinstance(cleaned.get("notify"), dict):
+        notify_copy = dict(cleaned["notify"])
+        for ch in ("tg_saved", "qqbot", "webhook"):
+            if ch in notify_copy and not isinstance(notify_copy[ch], dict):
+                notify_copy.pop(ch, None)
+        cleaned["notify"] = notify_copy
+    return cleaned
+
+
+def load_config(*, backup_on_error: bool = True, allow_corrupt: bool = False) -> dict:
+    cfg = default_config()
+    path = _config_path()
+    try:
+        with path.open("r", encoding="utf-8") as fh:
+            loaded = json.load(fh)
+    except FileNotFoundError:
+        return cfg
+    except OSError as exc:
+        if allow_corrupt:
+            return cfg
+        raise ConfigError(f"无法读取配置文件 {path}: {exc}") from exc
+    except ValueError as exc:
+        bak = _backup_corrupt_file(path) if backup_on_error else None
+        if allow_corrupt:
+            return cfg
+        hint = f"（已备份至 {bak}）" if bak else ""
+        raise ConfigError(f"配置文件损坏 {path}: {exc}{hint}") from exc
+    if not isinstance(loaded, dict):
+        bak = _backup_corrupt_file(path) if backup_on_error else None
+        if allow_corrupt:
+            return cfg
+        hint = f"（已备份至 {bak}）" if bak else ""
+        raise ConfigError(f"配置文件格式无效（根节点不是 JSON 对象）: {path}{hint}")
+    schema_err = _validate_config_schema(loaded)
+    if schema_err:
+        bak = _backup_corrupt_file(path) if backup_on_error else None
+        if allow_corrupt:
+            return _deep_merge(cfg, _sanitize_corrupt_sections(loaded))
+        hint = f"（已备份至 {bak}）" if bak else ""
+        raise ConfigError(f"配置文件结构无效（{schema_err}）: {path}{hint}")
+    return _deep_merge(cfg, loaded)
 
 
 def save_config(cfg: dict) -> None:
@@ -254,28 +380,115 @@ def save_config(cfg: dict) -> None:
     atomic_write_json(_config_path(), cfg)
 
 
-def load_state() -> dict:
+def update_config(mutator) -> tuple[dict, object]:
+    """Read-modify-write config.json under config.lock."""
+    ensure_data_dir()
+    with file_lock("config.lock"):
+        cfg = load_config()
+        result = mutator(cfg)
+        save_config(cfg)
+        return cfg, result
+
+
+def load_state(*, backup_on_error: bool = True, allow_corrupt: bool = False) -> dict:
     path = _state_path()
     try:
         with path.open("r", encoding="utf-8") as fh:
             data = json.load(fh)
-    except OSError:
+    except FileNotFoundError:
         return {"tasks": {}}
-    except ValueError:
-        _backup_corrupt_file(path)
-        return {"tasks": {}}
+    except OSError as exc:
+        if allow_corrupt:
+            return {"tasks": {}}
+        raise StateError(f"无法读取状态文件 {path}: {exc}") from exc
+    except ValueError as exc:
+        bak = _backup_corrupt_file(path) if backup_on_error else None
+        if allow_corrupt:
+            return {"tasks": {}}
+        hint = f"（已备份至 {bak}）" if bak else ""
+        raise StateError(f"状态文件损坏 {path}: {exc}{hint}") from exc
     if not isinstance(data, dict):
-        _backup_corrupt_file(path)
-        return {"tasks": {}}
-        return {"tasks": {}}
-    if not isinstance(data.get("tasks"), dict):
+        bak = _backup_corrupt_file(path) if backup_on_error else None
+        if allow_corrupt:
+            return {"tasks": {}}
+        hint = f"（已备份至 {bak}）" if bak else ""
+        raise StateError(f"状态文件格式无效（根节点不是 JSON 对象）: {path}{hint}")
+    tasks = data.get("tasks")
+    if tasks is None:
         data["tasks"] = {}
+    elif not isinstance(tasks, dict):
+        bak = _backup_corrupt_file(path) if backup_on_error else None
+        if allow_corrupt:
+            data["tasks"] = {}
+        else:
+            hint = f"（已备份至 {bak}）" if bak else ""
+            raise StateError(f"状态文件 tasks 字段无效: {path}{hint}")
     return data
 
 
 def save_state(state: dict) -> None:
     ensure_data_dir()
     atomic_write_json(_state_path(), state)
+
+
+def remove_task_state(task_id: str) -> bool:
+    if not task_id:
+        return False
+    ensure_data_dir()
+    with file_lock("state.lock"):
+        state = load_state(allow_corrupt=True)
+        tasks_state = state.get("tasks")
+        if isinstance(tasks_state, dict) and task_id in tasks_state:
+            tasks_state.pop(task_id, None)
+            save_state(state)
+            return True
+    return False
+
+
+def remove_task_by_key(key: str) -> tuple[dict, dict | None]:
+    removed: dict | None = None
+
+    def _mutate(cfg: dict) -> dict | None:
+        nonlocal removed
+        task = find_task(cfg, key)
+        if not task:
+            return None
+        removed = task
+        cfg["tasks"] = [item for item in (cfg.get("tasks") or []) if item is not task]
+        return task
+
+    cfg, task = update_config(_mutate)
+    if isinstance(task, dict):
+        try:
+            remove_task_state(str(task.get("id") or ""))
+        except OSError:
+            pass
+    return cfg, removed
+
+
+def apply_qq_binding(cfg: dict, result: dict) -> dict:
+    qq = cfg.setdefault("notify", {}).setdefault("qqbot", {})
+    old_app_id = str(qq.get("app_id") or "")
+    new_app_id = str(result.get("app_id") or "").strip()
+    new_secret = str(result.get("app_secret") or "").strip()
+    if new_app_id:
+        qq["app_id"] = new_app_id
+    if new_secret:
+        qq["app_secret"] = new_secret
+    user_openid = str(result.get("user_openid") or "").strip()
+    scene = str(qq.get("scene") or "c2c")
+    if old_app_id and new_app_id and old_app_id != new_app_id and scene == "c2c":
+        qq["target"] = ""
+    if user_openid and scene == "c2c":
+        qq["target"] = user_openid
+    qq["enabled"] = True
+    return {
+        "app_id": str(qq.get("app_id") or ""),
+        "has_secret": bool(new_secret),
+        "user_openid": user_openid,
+        "scene": scene,
+        "target": str(qq.get("target") or ""),
+    }
 
 
 def redact_config(cfg: dict) -> dict:
@@ -304,11 +517,17 @@ def redact_config(cfg: dict) -> dict:
                     key: (value if value in (None, "") else REDACTED)
                     for key, value in headers.items()
                 }
+            elif headers not in (None, ""):
+                webhook["headers"] = REDACTED
     return out
 
 
 def validate_task_id(task_id: str) -> bool:
-    return isinstance(task_id, str) and bool(_TASK_ID_RE.fullmatch(task_id))
+    return (
+        isinstance(task_id, str)
+        and bool(_TASK_ID_RE.fullmatch(task_id))
+        and task_id.lower() not in RESERVED_TASK_IDS
+    )
 
 
 def generate_task_id(existing_ids: set[str], prefix: str = "t") -> str:
@@ -386,6 +605,8 @@ def make_task(
     alert_mode = str(balance_alert_mode or "first").strip().lower()
     if alert_mode not in ("first", "daily", "always"):
         alert_mode = "first"
+    dmin = max(0, _as_int(delay_min, 0))
+    dmax = max(dmin, _as_int(delay_max, 1800))
     return {
         "id": task_id,
         "name": str(name),
@@ -393,8 +614,8 @@ def make_task(
         "chat_title": str(chat_title),
         "command": str(command),
         "cron": str(cron).strip() or "5 8 * * *",
-        "delay_min": max(0, _as_int(delay_min, 0)),
-        "delay_max": max(0, _as_int(delay_max, 1800)),
+        "delay_min": dmin,
+        "delay_max": dmax,
         "wait_reply": max(0, _as_int(wait_reply, 15)),
         "reply_from": str(reply_from or ""),
         "retries": max(0, _as_int(retries, 1)),
@@ -409,6 +630,19 @@ def make_task(
         "failure_regex": str(failure_regex or "").strip(),
         "unknown_as_ok": bool(unknown_as_ok),
     }
+
+
+def find_task_by_id(cfg: dict, task_id: str) -> dict | None:
+    tasks = cfg.get("tasks") if isinstance(cfg, dict) else None
+    if not isinstance(tasks, list):
+        return None
+    target = str(task_id).strip() if task_id is not None else ""
+    if not target:
+        return None
+    for task in tasks:
+        if isinstance(task, dict) and str(task.get("id", "")) == target:
+            return task
+    return None
 
 
 def find_task(cfg: dict, key: str) -> dict | None:
@@ -452,6 +686,30 @@ def append_log(line: str, max_bytes: int = 2 * 1024 * 1024) -> None:
                 os.chmod(log_path, 0o600)
             except OSError:
                 pass
+    except OSError:
+        pass
+
+
+def harden_and_rotate_cron_log(max_bytes: int = 2 * 1024 * 1024) -> None:
+    data_dir = ensure_data_dir()
+    cron_log = data_dir / "logs" / "cron.log"
+    try:
+        with file_lock("log.lock"):
+            if not cron_log.is_file():
+                return
+            try:
+                os.chmod(cron_log, 0o600)
+            except OSError:
+                pass
+            if max_bytes > 0 and cron_log.stat().st_size > max_bytes:
+                rotated = cron_log.with_name("cron.log.1")
+                shutil.copy2(cron_log, rotated)
+                try:
+                    os.chmod(rotated, 0o600)
+                except OSError:
+                    pass
+                with cron_log.open("r+b") as fh:
+                    fh.truncate(0)
     except OSError:
         pass
 

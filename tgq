@@ -20,6 +20,12 @@ if [ -z "${TGQ_HOME:-}" ]; then
     TGQ_HOME="${XDG_CONFIG_HOME:-$HOME/.config}/tgq"
   fi
 fi
+case "$TGQ_HOME" in
+  /*) ;;
+  "~") TGQ_HOME="$HOME" ;;
+  "~/"*) TGQ_HOME="$HOME/${TGQ_HOME#~/}" ;;
+  *) TGQ_HOME="$PWD/$TGQ_HOME" ;;
+esac
 export TGQ_HOME
 
 if [ -x "$SCRIPT_DIR/venv/bin/python" ]; then
@@ -34,5 +40,6 @@ else
   fi
 fi
 
-export PYTHONPATH="$SCRIPT_DIR${PYTHONPATH:+:$PYTHONPATH}"
+cd "$SCRIPT_DIR"
+export PYTHONPATH="$SCRIPT_DIR"
 exec "$PYTHON" -m tgq_cli "$@"

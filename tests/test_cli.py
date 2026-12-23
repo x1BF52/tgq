@@ -126,12 +126,41 @@ class CliAndUiTests(unittest.TestCase):
                     self.assertEqual(cli.cmd_config(parser.parse_args(["config", "--json", "--timezone", "UTC"])), 0)
                 self.assertEqual(json.loads(buf.getvalue())["timezone"], "UTC")
 
-                # add rejects invalid regex
+                # add rejects invalid regex and non-finite threshold and reserved id
                 with redirect_stderr(io.StringIO()):
                     self.assertEqual(
                         cli.cmd_add(parser.parse_args(["add", "--chat", "-1", "--name", "bad", "--success-regex", "["])),
                         1,
                     )
+                    self.assertEqual(
+                        cli.cmd_add(parser.parse_args(["add", "--chat", "-1", "--name", "bad", "--balance-threshold", "nan"])),
+                        1,
+                    )
+                    self.assertEqual(
+                        cli.cmd_add(parser.parse_args(["add", "--chat", "-1", "--name", "bad", "--id", "all"])),
+                        1,
+                    )
+
+                # top-level main() returns JSON error when config.json is corrupt and --json is set
+                (Path(tmp) / "config.json").write_text("{broken", encoding="utf-8")
+                buf = io.StringIO()
+                with redirect_stdout(buf), redirect_stderr(io.StringIO()):
+                    rc = cli.main(["ls", "--json"])
+                self.assertEqual(rc, 1)
+                self.assertFalse(json.loads(buf.getvalue())["ok"])
+
+                # cron rm still works even when config.json is corrupt
+                with mock.patch("tgq_cli.scheduler.remove_crontab") as rm_cron, redirect_stdout(io.StringIO()):
+                    self.assertEqual(cli.main(["cron", "rm"]), 0)
+                rm_cron.assert_called_once()
+
+                # menu handles corrupt config gracefully without raising unhandled traceback
+                from tgq_cli import menu
+
+                err_buf = io.StringIO()
+                with redirect_stdout(io.StringIO()), redirect_stderr(err_buf):
+                    self.assertEqual(menu.run_menu(), 1)
+                self.assertIn("损坏", err_buf.getvalue())
 
         # non-TTY main([]) returns 2 and prints help to stderr
         err = io.StringIO()

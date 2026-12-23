@@ -155,6 +155,27 @@ class QrConnectTests(unittest.TestCase):
         self.assertEqual(m_poll.call_count, 3)
         self.assertEqual(len(expired_calls), 2)
 
+    def test_qr_connect_times_out_on_endless_pending(self):
+        clock = iter([0.0, 1.0, 2.0, 11.0])
+        with mock.patch(
+            "tgq_cli.qqbot_qr.create_bind_task", return_value=("t1", "k1")
+        ), mock.patch(
+            "tgq_cli.qqbot_qr.poll_bind_result",
+            return_value={
+                "status": qqbot_qr.BIND_PENDING,
+                "bot_app_id": "",
+                "bot_encrypt_secret": "",
+                "user_openid": "",
+            },
+        ):
+            with self.assertRaises(RuntimeError) as cm:
+                qqbot_qr.qr_connect(
+                    sleep_fn=lambda seconds: None,
+                    max_wait_seconds=10.0,
+                    monotonic_fn=lambda: next(clock),
+                )
+        self.assertIn("timed out", str(cm.exception).lower())
+
 
 if __name__ == "__main__":
     unittest.main()

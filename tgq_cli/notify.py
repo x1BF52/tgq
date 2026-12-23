@@ -21,6 +21,17 @@ QQ_AUTH_CODES = {11244, 11281, 11282}
 QQ_MARKDOWN_FALLBACK_CODES = {40054008}
 QQ_SCENES = {"c2c", "group", "channel", "dms"}
 QQ_TIMEOUT = 10
+MAX_HTTP_RESPONSE_BYTES = 64 * 1024
+_HEADER_NAME_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
+_RESERVED_WEBHOOK_HEADERS = frozenset({
+    "host",
+    "content-length",
+    "transfer-encoding",
+    "connection",
+    "te",
+    "upgrade",
+    "proxy-authorization",
+})
 
 _QQ_URL_RE = re.compile(r"(?:https?://|www\.)[^\s<>()]+", re.IGNORECASE)
 
@@ -41,10 +52,14 @@ def _direct_opener(allow_redirect: bool = False):
     return urllib.request.build_opener(*handlers)
 
 
+def _has_control_chars(text: str) -> bool:
+    return any(ord(ch) < 32 or ord(ch) == 127 for ch in text)
+
+
 def is_valid_https_url(raw: str) -> bool:
     try:
         text = str(raw).strip()
-        if not text:
+        if not text or _has_control_chars(text) or any(ch.isspace() for ch in text):
             return False
         parsed = urllib.parse.urlsplit(text)
         if parsed.scheme.lower() != "https":
@@ -60,10 +75,19 @@ def is_valid_https_url(raw: str) -> bool:
         return False
 
 
+def is_valid_qq_api_base(raw: str) -> bool:
+    text = str(raw).strip()
+    if not is_valid_https_url(text):
+        return False
+    if "?" in text or "#" in text:
+        return False
+    return True
+
+
 def is_valid_webhook_url(raw: str) -> bool:
     try:
         text = str(raw).strip()
-        if not text:
+        if not text or _has_control_chars(text) or any(ch.isspace() for ch in text):
             return False
         parsed = urllib.parse.urlsplit(text)
         if parsed.scheme.lower() not in ("http", "https"):
@@ -77,6 +101,36 @@ def is_valid_webhook_url(raw: str) -> bool:
         return True
     except Exception:
         return False
+
+
+def validate_webhook_headers(raw_headers: object) -> tuple[dict[str, str], str]:
+    if raw_headers is None or raw_headers == "":
+        return {}, ""
+    parsed_headers = raw_headers
+    if isinstance(raw_headers, str):
+        text = raw_headers.strip()
+        if not text:
+            return {}, ""
+        try:
+            parsed_headers = json.loads(text)
+        except (json.JSONDecodeError, ValueError):
+            return {}, "invalid webhook headers"
+    if not isinstance(parsed_headers, dict):
+        return {}, "invalid webhook headers"
+    out: dict[str, str] = {}
+    for key, value in parsed_headers.items():
+        if key is None or value is None or isinstance(value, (dict, list)):
+            return {}, f"invalid webhook header value for {key}"
+        k = str(key).strip()
+        v = str(value)
+        if not k or not _HEADER_NAME_RE.fullmatch(k):
+            return {}, f"invalid webhook header name: {k[:40]}"
+        if k.lower() in _RESERVED_WEBHOOK_HEADERS:
+            return {}, f"disallowed webhook header: {k}"
+        if _has_control_chars(v) or v != v.strip():
+            return {}, f"invalid webhook header value for {k}"
+        out[k] = v
+    return out, ""
 
 
 _is_valid_webhook_url = is_valid_webhook_url
@@ -103,16 +157,30 @@ def format_qq_markdown(title: str, body: str) -> str:
     return "\n\n".join(parts)
 
 
-def _read_body(resp: object) -> str:
+def _read_body_limited(resp: object, max_bytes: int = MAX_HTTP_RESPONSE_BYTES) -> tuple[str, str | None, bool]:
     try:
-        raw = resp.read()  # type: ignore[attr-defined]
-    except Exception:
-        return ""
+        read_fn = getattr(resp, "read")
+        try:
+            raw = read_fn(max_bytes + 1)
+        except TypeError:
+            raw = read_fn()
+    except Exception as exc:
+        return "", f"read failed: {str(exc)[:180]}", False
     if isinstance(raw, bytes):
-        return raw.decode("utf-8", "replace")
+        truncated = len(raw) > max_bytes
+        if truncated:
+            raw = raw[:max_bytes]
+        return raw.decode("utf-8", "replace"), None, truncated
     if raw is None:
-        return ""
-    return str(raw)
+        return "", None, False
+    text = str(raw)
+    truncated = len(text) > max_bytes
+    return text[:max_bytes], None, truncated
+
+
+def _read_body(resp: object) -> str:
+    body, _, _ = _read_body_limited(resp)
+    return body
 
 
 def _content_type(headers: object) -> str:
@@ -137,11 +205,13 @@ def _http_request(
         resp = op.open(req, timeout=timeout)  # type: ignore[attr-defined]
     except urllib.error.HTTPError as exc:
         try:
+            body, _, truncated = _read_body_limited(exc)
             return {
                 "status": int(getattr(exc, "code", 0) or 0),
-                "body": _read_body(exc),
+                "body": body,
                 "content_type": _content_type(getattr(exc, "headers", None)),
                 "error": None,
+                "truncated": truncated,
             }
         finally:
             try:
@@ -149,17 +219,27 @@ def _http_request(
             except Exception:
                 pass
     except Exception as exc:
-        return {"status": None, "body": "", "content_type": "", "error": str(exc)[:200]}
+        return {"status": None, "body": "", "content_type": "", "error": str(exc)[:200], "truncated": False}
     try:
         status = getattr(resp, "status", None)
         if status is None:
             getcode = getattr(resp, "getcode", None)
             status = getcode() if callable(getcode) else 0
+        body, read_error, truncated = _read_body_limited(resp)
+        if read_error is not None:
+            return {
+                "status": None,
+                "body": "",
+                "content_type": _content_type(getattr(resp, "headers", None)),
+                "error": read_error,
+                "truncated": False,
+            }
         return {
             "status": int(status or 0),
-            "body": _read_body(resp),
+            "body": body,
             "content_type": _content_type(getattr(resp, "headers", None)),
             "error": None,
+            "truncated": truncated,
         }
     finally:
         close = getattr(resp, "close", None)
@@ -258,7 +338,7 @@ def _resolve_token_url(raw: str) -> tuple[str, str]:
     text = (raw or "").strip()
     if not text:
         return QQ_TOKEN_URL, ""
-    if not is_valid_https_url(text):
+    if not is_valid_qq_api_base(text):
         return "", "invalid HTTPS URL"
     try:
         host = (urllib.parse.urlsplit(text).hostname or "").rstrip(".").lower()
@@ -453,7 +533,7 @@ def send_qq_bot(cfg: dict, title: str = "", body: str = "", *, opener: object | 
         if token_error:
             return {"ok": False, "error": token_error}
     server = str(cfg.get("server") or "").strip()
-    if server and not is_valid_https_url(server):
+    if server and not is_valid_qq_api_base(server):
         return {"ok": False, "error": "invalid HTTPS URL"}
 
     sandbox = _truthy(cfg.get("sandbox"), False)
@@ -537,18 +617,9 @@ def send_webhook(
     if not is_valid_webhook_url(url):
         return {"ok": False, "error": "invalid webhook URL"}
 
-    headers: dict[str, str] = {}
-    raw_headers = cfg_wh.get("headers")
-    if isinstance(raw_headers, str):
-        try:
-            raw_headers = json.loads(raw_headers) if raw_headers.strip() else {}
-        except (json.JSONDecodeError, ValueError):
-            raw_headers = {}
-    if isinstance(raw_headers, dict):
-        for key, value in raw_headers.items():
-            if key is None:
-                continue
-            headers[str(key)] = str(value)
+    headers, header_err = validate_webhook_headers(cfg_wh.get("headers"))
+    if header_err:
+        return {"ok": False, "error": header_err}
     if not any(key.lower() == "content-type" for key in headers):
         headers["Content-Type"] = "application/json"
     if not any(key.lower() == "user-agent" for key in headers):
@@ -571,7 +642,7 @@ def send_webhook(
         }
     if raw.strip() == "":
         return {"ok": True, "status": status}
-    if "json" in content_type:
+    if "json" in content_type and not res.get("truncated"):
         try:
             json.loads(raw)
         except (json.JSONDecodeError, ValueError):

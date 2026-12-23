@@ -306,7 +306,10 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(result2["status"], "ok")
         self.assertEqual(result2["reply"], "checked")
-        self.assertEqual(result2["notifications"], [])
+        self.assertEqual(len(result2["notifications"]), 1)
+        self.assertEqual(result2["notifications"][0]["channel"], "dispatch")
+        self.assertFalse(result2["notifications"][0]["ok"])
+        self.assertIn("notify boom", result2["notifications"][0]["error"])
 
     async def test_failure_preserves_last_success_date(self):
         task = self.make_task(retries=0)
@@ -531,7 +534,7 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
 
         def notify_fn(cfg, title, body, event):
             sent.append((title, event))
-            return []
+            return [{"channel": "qqbot", "ok": True, "error": ""}]
 
         # first mode: alert once, suppress second, notify recovery, silence next ok
         task = self.make_task(retries=0, notify_on="fail", balance_threshold=2.0, balance_alert_mode="first")
@@ -605,6 +608,113 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertTrue(r_th["balance_alert"])
         self.assertEqual(len(sent), 2)
+
+    async def test_low_balance_alert_not_suppressed_when_delivery_fails(self):
+        attempts = []
+
+        def notify_fn(cfg, title, body, event):
+            attempts.append(title)
+            if len(attempts) == 1:
+                return [{"channel": "qqbot", "ok": False, "error": "network down"}]
+            return [{"channel": "qqbot", "ok": True, "error": ""}]
+
+        task = self.make_task(retries=0, notify_on="fail", balance_threshold=2.0, balance_alert_mode="first")
+        state = {"tasks": {}}
+        r1 = await runner.run_task(
+            task, self.make_cfg(), state, client=object(), no_delay=True,
+            send_fn=lambda c, t: self._async({"ok": True, "reply": "签到成功 余额：$1.0"}),
+            notify_fn=notify_fn, now_fn=lambda: self.now,
+        )
+        self.assertTrue(r1["balance_alert"])
+        self.assertEqual(state["tasks"]["t1"]["status"], "ok")
+        self.assertNotIn("last_alert_level", state["tasks"]["t1"])
+
+        # Next run still alerts because first delivery failed
+        r2 = await runner.run_task(
+            task, self.make_cfg(), state, client=object(), force=True, no_delay=True,
+            send_fn=lambda c, t: self._async({"ok": True, "reply": "签到成功 余额：$0.8"}),
+            notify_fn=notify_fn, now_fn=lambda: self.now,
+        )
+        self.assertTrue(r2["balance_alert"])
+        self.assertEqual(state["tasks"]["t1"]["last_alert_level"], "low")
+        self.assertEqual(len(attempts), 2)
+
+        # Third run is now suppressed
+        r3 = await runner.run_task(
+            task, self.make_cfg(), state, client=object(), force=True, no_delay=True,
+            send_fn=lambda c, t: self._async({"ok": True, "reply": "签到成功 余额：$0.7"}),
+            notify_fn=notify_fn, now_fn=lambda: self.now,
+        )
+        self.assertFalse(r3["balance_alert"])
+        self.assertEqual(len(attempts), 2)
+
+    async def test_telegram_connect_failure_records_state_and_notifies(self):
+        from contextlib import asynccontextmanager
+
+        notified = []
+
+        @asynccontextmanager
+        async def failing_open_client(cfg):
+            raise RuntimeError("Telegram 未登录，请先执行 tgq login")
+            yield  # pragma: no cover
+
+        def notify_fn(cfg, title, body, event):
+            notified.append((title, body, event))
+            return [{"channel": "webhook", "ok": True, "error": ""}]
+
+        task = self.make_task(retries=2, retry_delay=10, notify_on="fail")
+        state = {"tasks": {}}
+        sleep_calls = []
+
+        async def sleep_fn(sec):
+            sleep_calls.append(sec)
+
+        with mock.patch("tgq_cli.tg_client.open_client", side_effect=failing_open_client):
+            res = await runner.run_task(
+                task, self.make_cfg(), state, client=None, no_delay=True,
+                sleep_fn=sleep_fn, notify_fn=notify_fn, now_fn=lambda: self.now,
+            )
+        self.assertEqual(res["status"], "failed")
+        self.assertIn("未登录", res["error"])
+        # Non-retryable error fails immediately without sleeping
+        self.assertEqual(sleep_calls, [])
+        self.assertEqual(state["tasks"]["t1"]["status"], "failed")
+        self.assertEqual(len(notified), 1)
+        self.assertEqual(res["notifications"][0]["channel"], "webhook")
+        self.assertTrue(res["notifications"][0]["ok"])
+
+    def test_extract_balance_rejects_malformed_trailing_tokens(self):
+        self.assertIsNone(runner.extract_balance("余额：1,23"))
+        self.assertIsNone(runner.extract_balance("余额：12.34.56"))
+        self.assertIsNone(runner.extract_balance("余额：1e"))
+        self.assertIsNone(runner.extract_balance("余额：1e+"))
+        self.assertAlmostEqual(runner.extract_balance("余额：10EUR"), 10.0)
+        self.assertAlmostEqual(runner.extract_balance("Balance: $3.22."), 3.22)
+
+    async def test_run_tasks_scheduled_id_strict_matching(self):
+        cfg = {
+            "timezone": "UTC",
+            "tasks": [
+                {"id": "t_on", "name": "Enabled", "enabled": True, "command": "/c", "chat_id": 1},
+                {"id": "t_off", "name": "Disabled", "enabled": False, "command": "/c", "chat_id": 2},
+            ],
+        }
+        with mock.patch("tgq_cli.config.harden_and_rotate_cron_log"):
+            res_missing = await runner.run_tasks(cfg, scheduled_id="1")
+            self.assertEqual(res_missing[0]["status"], "skipped")
+            self.assertEqual(res_missing[0]["reason"], "task_not_found")
+
+            res_by_name = await runner.run_tasks(cfg, scheduled_id="Enabled")
+            self.assertEqual(res_by_name[0]["status"], "skipped")
+            self.assertEqual(res_by_name[0]["reason"], "task_not_found")
+
+            res_disabled = await runner.run_tasks(cfg, scheduled_id="t_off")
+            self.assertEqual(res_disabled[0]["status"], "skipped")
+            self.assertEqual(res_disabled[0]["reason"], "task_disabled")
+
+            res_all_kw = await runner.run_tasks(cfg, scheduled_id="all")
+            self.assertEqual(res_all_kw[0]["status"], "skipped")
+            self.assertEqual(res_all_kw[0]["reason"], "task_not_found")
 
 
 class StateConcurrencyTests(unittest.TestCase):

@@ -64,12 +64,18 @@ class ConfigTests(unittest.TestCase):
         self.assertFalse(cfg["notify"]["webhook"]["enabled"])
         self.assertEqual(cfg["tasks"], [{"id": "task_1"}])
 
-    def test_load_config_invalid_file_returns_default(self):
+    def test_load_config_invalid_file_raises_and_allow_corrupt_returns_default(self):
         config_path = self.home / "config.json"
-        for raw in ("{not json", "[]", '"string"'):
+        for raw in ("{not json", "[]", '"string"', '{"telegram": []}', '{"telegram": null}', '{"notify": {"qqbot": "bad"}}'):
             with self.subTest(raw=raw):
                 config_path.write_text(raw, encoding="utf-8")
-                self.assertEqual(config.load_config(), config.default_config())
+                with mock.patch("sys.stderr"):
+                    with self.assertRaises(config.ConfigError):
+                        config.load_config()
+                    self.assertEqual(
+                        config.load_config(backup_on_error=False, allow_corrupt=True),
+                        config.default_config(),
+                    )
 
     def test_save_config_roundtrip(self):
         config.save_config({"timezone": "UTC"})
@@ -87,9 +93,15 @@ class ConfigTests(unittest.TestCase):
         state_path = self.home / "state.json"
         self.assertEqual(stat.S_IMODE(state_path.stat().st_mode), 0o600)
         state_path.write_text(json.dumps({"tasks": []}), encoding="utf-8")
-        self.assertEqual(config.load_state(), {"tasks": {}})
+        with mock.patch("sys.stderr"):
+            with self.assertRaises(config.StateError):
+                config.load_state()
+            self.assertEqual(config.load_state(backup_on_error=False, allow_corrupt=True), {"tasks": {}})
         state_path.write_text("{bad json", encoding="utf-8")
-        self.assertEqual(config.load_state(), {"tasks": {}})
+        with mock.patch("sys.stderr"):
+            with self.assertRaises(config.StateError):
+                config.load_state()
+            self.assertEqual(config.load_state(backup_on_error=False, allow_corrupt=True), {"tasks": {}})
 
     def test_redact_config(self):
         original = {
@@ -138,17 +150,35 @@ class ConfigTests(unittest.TestCase):
         cfg_path = cfg_dir / "config.json"
         cfg_path.write_text("{corrupt", encoding="utf-8")
         with mock.patch("sys.stderr"):
-            loaded = config.load_config()
-        self.assertEqual(loaded, config.default_config())
-        bak = cfg_dir / "config.json.bak"
-        self.assertTrue(bak.is_file())
-        self.assertEqual(bak.read_text(encoding="utf-8"), "{corrupt")
+            with self.assertRaises(config.ConfigError):
+                config.load_config()
+        baks = sorted(cfg_dir.glob("config.json.bak*"))
+        self.assertEqual(len(baks), 1)
+        self.assertEqual(baks[0].read_text(encoding="utf-8"), "{corrupt")
+        self.assertEqual(stat.S_IMODE(baks[0].stat().st_mode), 0o600)
 
     def test_validate_task_id(self):
-        for task_id in ("a", "A1", "task_1-x", "a" * 32):
+        for task_id in ("a", "A1", "task_1-x", "_under", "a" * 32):
             self.assertTrue(config.validate_task_id(task_id), task_id)
-        for task_id in ("", "a" * 33, "bad id", "bad/id", "中文", None, 123):
+        for task_id in ("", "all", "ALL", "-flag", "--force", "a" * 33, "bad id", "bad/id", "中文", None, 123):
             self.assertFalse(config.validate_task_id(task_id), task_id)
+
+    def test_redact_non_dict_webhook_headers_and_delay_clamp(self):
+        redacted = config.redact_config({"notify": {"webhook": {"url": "https://a", "headers": '{"Authorization":"Bearer x"}'}}})
+        self.assertEqual(redacted["notify"]["webhook"]["headers"], config.REDACTED)
+        t = config.make_task(task_id="t1", delay_min=500, delay_max=100)
+        self.assertEqual(t["delay_min"], 500)
+        self.assertEqual(t["delay_max"], 500)
+
+    def test_remove_task_by_key_uses_state_lock(self):
+        config.save_config({"tasks": [config.make_task(task_id="t1", name="One"), config.make_task(task_id="t2", name="Two")]})
+        config.save_state({"tasks": {"t1": {"status": "ok"}, "t2": {"status": "ok"}}})
+        cfg, removed = config.remove_task_by_key("t1")
+        self.assertEqual(removed["id"], "t1")
+        self.assertEqual([t["id"] for t in cfg["tasks"]], ["t2"])
+        st = config.load_state()
+        self.assertNotIn("t1", st["tasks"])
+        self.assertIn("t2", st["tasks"])
 
     def test_generate_task_id(self):
         with mock.patch("tgq_cli.config.secrets.token_hex", side_effect=["111111", "222222"]):
@@ -228,11 +258,12 @@ class ConfigTests(unittest.TestCase):
         state_path = cfg_dir / "state.json"
         state_path.write_text("{bad", encoding="utf-8")
         with mock.patch("sys.stderr"):
-            loaded = config.load_state()
-        self.assertEqual(loaded, {"tasks": {}})
-        bak = cfg_dir / "state.json.bak"
-        self.assertTrue(bak.is_file())
-        self.assertEqual(bak.read_text(encoding="utf-8"), "{bad")
+            with self.assertRaises(config.StateError):
+                config.load_state()
+        baks = sorted(cfg_dir.glob("state.json.bak*"))
+        self.assertEqual(len(baks), 1)
+        self.assertEqual(baks[0].read_text(encoding="utf-8"), "{bad")
+        self.assertEqual(stat.S_IMODE(baks[0].stat().st_mode), 0o600)
 
         with config.file_lock("test.lock", blocking=False) as first:
             self.assertTrue(first)

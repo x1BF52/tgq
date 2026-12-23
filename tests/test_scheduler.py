@@ -51,8 +51,8 @@ class SchedulerTests(unittest.TestCase):
         line = lines[0]
         self.assertEqual(
             line,
-            "5 8 * * * TGQ_HOME='/tmp/tgq data/home' "
-            "'/opt/tgq tool/bin/tgq' run task_1 "
+            "5 8 * * * umask 077; TGQ_HOME='/tmp/tgq data/home' "
+            "'/opt/tgq tool/bin/tgq' run --scheduled-id=task_1 "
             ">> '/tmp/tgq data/home/logs/cron.log' 2>&1",
         )
         self.assertNotIn("CRON_TZ", line)
@@ -87,11 +87,17 @@ class SchedulerTests(unittest.TestCase):
         self.assertFalse(scheduler.validate_cron("99 99 * * *"))
         self.assertFalse(scheduler.validate_cron("5 8 32 * *"))
         self.assertFalse(scheduler.validate_cron("*/0 * * * *"))
+        self.assertFalse(scheduler.validate_cron("5\n8 * * *"))
+        self.assertFalse(scheduler.validate_cron("5 8 * * *\r"))
+        self.assertFalse(scheduler.validate_cron("５ 8 * * *"))
+        self.assertFalse(scheduler.validate_cron("99999999 8 * * *"))
         self.assertTrue(scheduler.validate_cron("5 8 * JAN MON-FRI"))
-        cfg = {"tasks": [{"id": "t1", "enabled": True, "cron": "5 8 * * *"}]}
+        self.assertEqual(scheduler.normalize_cron("  5   8  *   *  * "), "5 8 * * *")
+        cfg = {"tasks": [{"id": "t1", "enabled": True, "cron": "5   8 * * *"}]}
         lines = scheduler.build_cron_lines(
             cfg, tgq_bin="/opt/tgq", data_dir=Path("/tmp/a%b")
         )
+        self.assertTrue(lines[0].startswith("5 8 * * * "))
         self.assertIn(r"a\%b", lines[0])
 
     def test_merge_crontab_rejects_unclosed_block_and_newline_paths(self):

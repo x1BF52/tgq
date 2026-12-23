@@ -90,7 +90,9 @@ def _post_json(url: str, payload: dict, *, timeout: int = 10, opener: object | N
         if status is None:
             getcode = getattr(resp, "getcode", None)
             status = getcode() if callable(getcode) else 200
-        raw = resp.read()
+        text, read_err, truncated = _notify._read_body_limited(resp)
+        if read_err is not None:
+            raise RuntimeError(read_err)
     finally:
         close = getattr(resp, "close", None)
         if callable(close):
@@ -98,12 +100,10 @@ def _post_json(url: str, payload: dict, *, timeout: int = 10, opener: object | N
                 close()
             except Exception:
                 pass
-    if isinstance(raw, bytes):
-        text = raw.decode("utf-8", "replace")
-    else:
-        text = str(raw or "")
     if not (200 <= int(status or 0) < 300):
         raise RuntimeError(f"HTTP {status} from {url}")
+    if truncated:
+        raise RuntimeError("response body too large")
     if not text.strip():
         return {}
     try:
@@ -211,18 +211,25 @@ def qr_connect(
     max_poll_interval: float = 30.0,
     max_consecutive_errors: int = 10,
     max_expired_refreshes: int = 5,
+    max_wait_seconds: float = 600.0,
     host: str = "q.qq.com",
     timeout: int = 10,
     opener: object | None = None,
     sleep_fn=time.sleep,
+    monotonic_fn=time.monotonic,
 ) -> dict:
     expired_count = 0
     consecutive_errors = 0
+    deadline = monotonic_fn() + max_wait_seconds if max_wait_seconds > 0 else None
     while True:
+        if deadline is not None and monotonic_fn() >= deadline:
+            raise RuntimeError("QR bind timed out")
         task_id, key = create_bind_task(host=host, timeout=timeout, opener=opener)
         url = build_connect_url(task_id, "", host)
         _call_on_url(on_url, url, task_id)
         while True:
+            if deadline is not None and monotonic_fn() >= deadline:
+                raise RuntimeError("QR bind timed out")
             try:
                 res = poll_bind_result(task_id, host=host, timeout=timeout, opener=opener)
                 consecutive_errors = 0
