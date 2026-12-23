@@ -241,6 +241,23 @@ def _extract_message_text(event: object) -> str:
     return text if isinstance(text, str) else ""
 
 
+async def _resolve_chat_entity(client, target):
+    try:
+        return await client.get_input_entity(target)
+    except ValueError:
+        get_dialogs = getattr(client, "get_dialogs", None)
+        if callable(get_dialogs):
+            try:
+                await get_dialogs(limit=200)
+                return await client.get_input_entity(target)
+            except ValueError:
+                pass
+        get_entity = getattr(client, "get_entity", None)
+        if callable(get_entity):
+            return await get_entity(target)
+        raise
+
+
 async def send_checkin(client, task: dict) -> dict:
     try:
         from telethon import events
@@ -248,7 +265,7 @@ async def send_checkin(client, task: dict) -> dict:
         raise RuntimeError("缺少 telethon 依赖，请运行: pip install -r requirements.txt") from exc
 
     target = _parse_chat_target(task.get("chat_id"))
-    entity = await client.get_input_entity(target)
+    entity = await _resolve_chat_entity(client, target)
     command = str(task.get("command") or "")
     try:
         wait_reply = max(0, int(task.get("wait_reply", 15) or 0))
@@ -264,11 +281,15 @@ async def send_checkin(client, task: dict) -> dict:
 
     sent_box: dict[str, object] = {"sent": None}
     reply_box = {"text": ""}
+    fallback_box = {"text": ""}
     done = asyncio.Event()
     pending: list[object] = []
 
     async def get_sender_info(event: object) -> tuple[str, object, bool | None]:
-        sender = getattr(event, "sender", None)
+        try:
+            sender = getattr(event, "sender", None)
+        except Exception:
+            sender = None
         if sender is None:
             get_sender = getattr(event, "get_sender", None)
             if callable(get_sender):
@@ -316,23 +337,36 @@ async def send_checkin(client, task: dict) -> dict:
                 return True
         return True
 
-    async def matches(event: object, sent: object) -> bool:
+    async def matches(event: object, sent: object) -> tuple[bool, bool]:
+        """Return (is_direct_match, is_fallback_match)."""
         sent_id = getattr(sent, "id", None)
         reply_id = getattr(event, "reply_to_msg_id", None)
         if sent_id is not None and reply_id is not None and reply_id != sent_id:
-            return False
+            return False, False
         is_reply = sent_id is not None and reply_id == sent_id
         if reply_from:
             if is_reply:
-                return await sender_matches(event, sent, reply_from, require_after=False)
-            return await sender_matches(event, sent, reply_from, require_after=True)
+                return await sender_matches(event, sent, reply_from, require_after=False), False
+            return await sender_matches(event, sent, reply_from, require_after=True), False
         if is_reply:
             if inferred_bot:
                 username, _, _ = await get_sender_info(event)
-                return bool(username) and username == inferred_bot
+                return bool(username) and username == inferred_bot, False
             _, _, is_bot = await get_sender_info(event)
-            return is_bot is True
-        return False
+            return is_bot is True, False
+        # Non-reply message from explicitly inferred @BotName: record as fallback if no direct reply arrives
+        if inferred_bot and reply_id is None:
+            if await sender_matches(event, sent, inferred_bot, require_after=True):
+                return False, True
+        return False, False
+
+    async def handle_event(event: object, sent: object) -> None:
+        direct, fallback = await matches(event, sent)
+        if direct:
+            reply_box["text"] = _extract_message_text(event)
+            done.set()
+        elif fallback and not fallback_box["text"]:
+            fallback_box["text"] = _extract_message_text(event)
 
     async def handler(event) -> None:
         if done.is_set():
@@ -341,9 +375,7 @@ async def send_checkin(client, task: dict) -> dict:
         if sent is None:
             pending.append(event)
             return
-        if await matches(event, sent):
-            reply_box["text"] = _extract_message_text(event)
-            done.set()
+        await handle_event(event, sent)
 
     client.add_event_handler(handler, events.NewMessage(chats=entity, incoming=True))
     sent = None
@@ -351,10 +383,9 @@ async def send_checkin(client, task: dict) -> dict:
         sent = await client.send_message(entity, command)
         sent_box["sent"] = sent
         for event in pending:
-            if await matches(event, sent):
-                reply_box["text"] = _extract_message_text(event)
-                done.set()
+            if done.is_set():
                 break
+            await handle_event(event, sent)
         pending.clear()
         if not done.is_set():
             try:
@@ -365,7 +396,7 @@ async def send_checkin(client, task: dict) -> dict:
         client.remove_event_handler(handler)
     return {
         "ok": True,
-        "reply": reply_box["text"],
+        "reply": reply_box["text"] or fallback_box["text"],
         "message_id": getattr(sent, "id", None),
     }
 

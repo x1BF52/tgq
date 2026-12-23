@@ -162,6 +162,23 @@ class CliAndUiTests(unittest.TestCase):
                     self.assertEqual(menu.run_menu(), 1)
                 self.assertIn("损坏", err_buf.getvalue())
 
+                # unattended run --scheduled-id dispatches HTTP alert when state.json is corrupt
+                config.save_config(
+                    {
+                        "timezone": "UTC",
+                        "notify": {"webhook": {"enabled": True, "url": "https://hook.example/cb"}},
+                        "tasks": [config.make_task(task_id="t1", name="Daily", chat_id=-1001, command="/c")],
+                    }
+                )
+                (Path(tmp) / "state.json").write_text("{corrupt-state", encoding="utf-8")
+                alerted = []
+                with mock.patch("tgq_cli.notify.dispatch_notifications", side_effect=lambda c, t, b, e: alerted.append((t, b)) or []), \
+                     redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                    rc = cli.main(["run", "--scheduled-id=t1"])
+                self.assertEqual(rc, 1)
+                self.assertEqual(len(alerted), 1)
+                self.assertIn("状态文件损坏", alerted[0][0])
+
         # non-TTY main([]) returns 2 and prints help to stderr
         err = io.StringIO()
         with mock.patch("sys.stdin.isatty", return_value=False), redirect_stderr(err):

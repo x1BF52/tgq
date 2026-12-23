@@ -24,6 +24,7 @@ from .config import (
     generate_task_id,
     get_data_dir,
     get_install_dir,
+    get_tz,
     load_config,
     load_state,
     make_task,
@@ -195,7 +196,8 @@ def send_test_push(cfg: dict, only: str = "all") -> list[dict]:
         channel = "tg_saved"
     if channel not in ("all", "tg_saved", "qqbot", "webhook"):
         return [{"channel": channel, "ok": False, "error": "unknown channel"}]
-    now_text = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    tz_name = str(cfg.get("timezone") or "Asia/Shanghai") if isinstance(cfg, dict) else "Asia/Shanghai"
+    now_text = datetime.now(get_tz(tz_name)).strftime("%Y-%m-%d %H:%M:%S")
     title = "TGQ 测试推送"
     body = f"这是一条来自 tgq 的测试通知。\n时间: {now_text}"
     event = {"type": "test", "timestamp": now_text}
@@ -777,8 +779,10 @@ def _task_edit(cfg: dict) -> None:
 
         _commit_config(cfg, _replace_task)
         refreshed = find_task_by_id(cfg, target_tid)
-        if refreshed is not None:
-            task = refreshed
+        if refreshed is None:
+            ui.warn("该任务已被其他操作删除，返回任务列表")
+            break
+        task = refreshed
         ui.ok("已保存")
     if cron_changed:
         _ask_sync_cron(cfg)

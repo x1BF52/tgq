@@ -148,6 +148,68 @@ class TgClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(res["reply"], "签到成功 余额：$5.00（本人）")
         self.assertEqual(handlers, [])
 
+    async def test_send_checkin_non_reply_fallback_for_inferred_bot_and_entity_cache_warm(self):
+        handlers = []
+        dialogs_called = []
+
+        class FakeClient:
+            def __init__(self):
+                self.warmed = False
+
+            async def get_input_entity(self, target):
+                if not self.warmed:
+                    raise ValueError("Could not find the input entity")
+                return target
+
+            async def get_dialogs(self, limit=200):
+                dialogs_called.append(limit)
+                self.warmed = True
+                return []
+
+            def add_event_handler(self, fn, event_filter):
+                handlers.append(fn)
+
+            def remove_event_handler(self, fn):
+                if fn in handlers:
+                    handlers.remove(fn)
+
+            async def send_message(self, entity, text):
+                return SimpleNamespace(id=200)
+
+        fake_telethon = ModuleType("telethon")
+        fake_events = ModuleType("telethon.events")
+        fake_events.NewMessage = lambda **kw: kw
+        fake_telethon.events = fake_events
+
+        client = FakeClient()
+        # Very short wait_reply (0.05s via float or 1s — wait_reply coerces int; test with direct monkeypatch on wait_for or wait_reply=1)
+        task = {"chat_id": -100999, "command": "/checkin@NoReplyBot", "wait_reply": 1, "reply_from": ""}
+
+        async def emit():
+            import asyncio
+            while not handlers:
+                await asyncio.sleep(0.01)
+            await asyncio.sleep(0.02)
+            # Bot posts a non-reply message (reply_to_msg_id=None) after our message
+            non_reply = SimpleNamespace(
+                id=201,
+                reply_to_msg_id=None,
+                raw_text="签到成功！余额：$2.50",
+                sender=SimpleNamespace(username="NoReplyBot", id=77, bot=True),
+            )
+            await handlers[0](non_reply)
+
+        with mock.patch.dict(sys.modules, {"telethon": fake_telethon, "telethon.events": fake_events}):
+            import asyncio
+            emitter = asyncio.create_task(emit())
+            res = await tg_client.send_checkin(client, task)
+            await emitter
+
+        self.assertEqual(dialogs_called, [200])
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["reply"], "签到成功！余额：$2.50")
+        self.assertEqual(handlers, [])
+
     def test_build_proxy_arg_rejects_unknown_scheme_and_invalid_port(self):
         fake_socks = ModuleType("python_socks")
         fake_socks.ProxyType = SimpleNamespace(SOCKS5="s5", SOCKS4="s4", HTTP="http")

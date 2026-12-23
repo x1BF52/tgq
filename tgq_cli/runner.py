@@ -125,8 +125,6 @@ _NON_RETRYABLE_PATTERNS = (
 
 
 def _is_non_retryable(exc: Exception) -> bool:
-    if isinstance(exc, ValueError):
-        return True
     msg = str(exc)
     return any(pat in msg for pat in _NON_RETRYABLE_PATTERNS)
 

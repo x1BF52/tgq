@@ -2,14 +2,18 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import copy
 import json
 import math
 import re
 import subprocess
 import sys
 
-from . import __version__, qqbot_qr, scheduler, tg_client, ui
+from . import __version__, notify, qqbot_qr, scheduler, tg_client, ui
 from .config import (
+    ConfigError,
+    StateError,
+    append_log,
     apply_qq_binding,
     build_install_command,
     find_bin_dir,
@@ -127,8 +131,9 @@ def cmd_status(args) -> int:
 
 def cmd_groups(args) -> int:
     cfg = load_config()
+    limit = max(1, int(args.limit))
     try:
-        groups = asyncio.run(tg_client.list_groups(cfg, limit=args.limit))
+        groups = asyncio.run(tg_client.list_groups(cfg, limit=limit))
     except Exception as exc:
         ui.err(f"获取群列表失败: {exc}")
         return 1
@@ -291,10 +296,39 @@ def cmd_enable(args, enabled: bool) -> int:
     return 0
 
 
+def _notify_unattended_data_error(cfg: dict | None, kind: str, error: str) -> None:
+    append_log(f"[tgq] {kind}: {error}")
+    if not isinstance(cfg, dict):
+        return
+    try:
+        cfg_http = copy.deepcopy(cfg)
+        notify_part = cfg_http.setdefault("notify", {})
+        if isinstance(notify_part, dict):
+            tg_part = notify_part.setdefault("tg_saved", {})
+            if isinstance(tg_part, dict):
+                tg_part["enabled"] = False
+        title = f"⚠️ TGQ {kind}"
+        body = f"定时签到因数据文件异常中止，请尽快检查。\n错误: {error}\n排查: 运行 tgq doctor"
+        notify.dispatch_notifications(cfg_http, title, body, {"type": "error", "kind": kind, "error": error})
+    except Exception:
+        pass
+
+
 def cmd_run(args) -> int:
-    cfg = load_config()
     as_json = bool(getattr(args, "json", False))
     scheduled_id = getattr(args, "scheduled_id", None)
+    unattended = scheduled_id is not None or not sys.stdin.isatty()
+    try:
+        cfg = load_config()
+    except ConfigError as exc:
+        if unattended:
+            fallback_cfg = load_config(backup_on_error=False, allow_corrupt=True)
+            _notify_unattended_data_error(fallback_cfg, "配置文件损坏", str(exc))
+        if as_json:
+            print(json.dumps({"ok": False, "error": str(exc), "results": []}, ensure_ascii=False))
+        else:
+            ui.err(str(exc))
+        return 1
     targets = list(args.targets or [])
     if scheduled_id is not None and targets:
         msg = "--scheduled-id 不能与位置参数同时使用"
@@ -331,6 +365,14 @@ def cmd_run(args) -> int:
                 scheduled_id=scheduled_id,
             )
         )
+    except StateError as exc:
+        if unattended:
+            _notify_unattended_data_error(cfg, "状态文件损坏", str(exc))
+        if as_json:
+            print(json.dumps({"ok": False, "error": str(exc), "results": []}, ensure_ascii=False))
+        else:
+            ui.err(str(exc))
+        return 1
     except Exception as exc:
         if as_json:
             print(json.dumps({"ok": False, "error": str(exc), "results": []}, ensure_ascii=False))

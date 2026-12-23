@@ -683,6 +683,29 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(res["notifications"][0]["channel"], "webhook")
         self.assertTrue(res["notifications"][0]["ok"])
 
+    async def test_transient_value_error_is_retried(self):
+        attempts = []
+
+        async def flaky_send(client, task):
+            attempts.append(1)
+            if len(attempts) == 1:
+                raise ValueError("temporary entity lookup error")
+            return {"ok": True, "reply": "签到成功"}
+
+        task = self.make_task(retries=1, retry_delay=1, notify_on="none")
+        res = await runner.run_task(
+            task,
+            self.make_cfg(),
+            {"tasks": {}},
+            client=object(),
+            no_delay=True,
+            sleep_fn=lambda s: self._async(None),
+            send_fn=flaky_send,
+            now_fn=lambda: self.now,
+        )
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(len(attempts), 2)
+
     def test_extract_balance_rejects_malformed_trailing_tokens(self):
         self.assertIsNone(runner.extract_balance("余额：1,23"))
         self.assertIsNone(runner.extract_balance("余额：12.34.56"))
